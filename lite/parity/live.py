@@ -16,10 +16,12 @@ from commands import session
 ap = argparse.ArgumentParser()
 ap.add_argument("fixture", type=Path)
 ap.add_argument("--strict", action="store_true")
+ap.add_argument("--check", action="store_true")
 args = ap.parse_args()
 fixture = json.loads(args.fixture.read_text())
 t, agent = fixture["now"], fixture["agent"]
 application = fixture["application"]
+destination = fixture.get("destination", "orders-db")
 bounds = {"from": t - 120000, "to": t + 120000}
 app = {"applicationName": application, "serviceTypeName": "JAVA"}
 common = dict(
@@ -33,7 +35,7 @@ common = dict(
     spanId="11",
     focusTimestamp=t,
     nodeKey=application + "^JAVA",
-    linkKey=application + "^JAVA~orders-db^MYSQL_EXECUTE_QUERY",
+    linkKey=application + "^JAVA~" + destination + "^MYSQL_EXECUTE_QUERY",
     callerRange=1,
     calleeRange=1,
     bidirectional="true",
@@ -96,7 +98,14 @@ def request(port, path, method, query, payload):
             except ValueError:
                 return response.status, raw.decode(errors="replace")
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode(errors="replace")[:1024]
+        raw = e.read().decode(errors="replace")
+        try:
+            error = json.loads(raw)
+        except ValueError:
+            return e.code, raw[:1024]
+        return e.code, {
+            k: error.get(k) for k in ("type", "title", "detail", "status", "error")
+        }
     except OSError as e:
         return 0, str(e)
 
@@ -143,6 +152,8 @@ def normalized(value, ids=False, clocks=False, order=False):
         if isinstance(v, list):
             if order and key in ("nodeDataArray", "linkDataArray"):
                 v = sorted(v, key=lambda row: row["key"])
+            elif order and key == "allowedAggregations":
+                v = sorted(v)
             return [walk(item) for item in v]
         if isinstance(v, dict):
             return {k: walk(w, k) for k, w in v.items()}
@@ -210,7 +221,7 @@ for path in sorted(
     if "getLink" in path:
         q.update(
             fromApplicationName=application,
-            toApplicationName="orders-db",
+            toApplicationName=destination,
             fromServiceTypeCode=1001,
             toServiceTypeCode=2101,
             fromServiceTypeName="JAVA",
@@ -533,13 +544,111 @@ ui_paths = {
 }
 missing = ui_paths - {r["path"] for r in results}
 assert len(ui_paths) >= 69 and not missing, missing
+
+
+def check_error(row):
+    path = row["path"].removeprefix("/api/")
+    expected = {
+        "errorTest/400requestHeader": 400,
+        "errorTest/basicJsonError": 400,
+        "errorTest/unterminatedJson": 500,
+        "user": 500,
+        "getAgentEvent": 404,
+        "transaction/traceCallTree": 404,
+        "alarm/channel/rule/{rule}/{channel}": 400,
+    }.get(path)
+    if path in {
+        "admin/agents",
+        "admin/applications",
+        "admin/agentIdMap",
+        "admin/getInactiveAgents",
+        "admin/duplicateAgentIdMap",
+    }:
+        expected = 403
+    if re.fullmatch(
+        r"alarm/(channel/)?(rule|template|channel)/1(/history|/state)?", path
+    ):
+        expected = 404
+    if not expected or row["java"] != expected or row["rust"] != expected:
+        return False
+    values = [row[k] for k in ("reference", "actual")]
+    if path == "errorTest/400requestHeader":
+        return all(
+            "HTTP Status 400" in v and "Request header is too large" in v
+            for v in values
+        )
+    if path == "errorTest/unterminatedJson":
+        return all(
+            isinstance(v, str) and v.startswith("[") and '"index"' in v for v in values
+        )
+    if not all(isinstance(v, dict) and v["status"] == expected for v in values):
+        return False
+    if "{rule}" in path:
+        return all(
+            v["title"] == "Validation failed"
+            and re.fullmatch(
+                r"Template-linked rule channels cannot be customized: ruleId=\d+",
+                v["detail"],
+            )
+            for v in values
+        )
+    return values[0] == values[1]
+
+
+def align_clocks(side, row):
+    # Only substitute values tied to this fixture by independent API reads.
+    records = {r["path"]: r[side] for r in results}
+    accepted = records["/api/transaction/metadata"]["metadata"][0][
+        "collectorAcceptTime"
+    ]
+    shutdown = next(
+        e["eventTimestamp"]
+        for e in records["/api/getAgentEvents"]
+        if e["eventTypeCode"] == 10200
+    )
+    data = normalized(row[side], order=True)
+    if "currentServerTime" in data:
+        data["currentServerTime"] = "<now>"
+    for segment in data.get("agentStatusTimeline", {}).get("timelineSegments", []):
+        for key in ("startTimestamp", "endTimestamp"):
+            if segment[key] == shutdown:
+                segment[key] = "<shutdown>"
+    for scatter in data.get("applicationScatterData", {"": data}).values():
+        for key in ("resultFrom", "resultTo"):
+            if scatter.get(key) == accepted:
+                scatter[key] = "<accepted>"
+        for dot in scatter.get("scatter", {}).get("dotList", []):
+            if dot[0] + scatter["from"] == accepted:
+                dot[0] = "<accepted-offset>"
+    return data
+
+
+for row in results:
+    if row["status"] == "reference-error" and check_error(row):
+        row["status"] = "negative"
+    if (
+        row["status"] == "different"
+        and row["path"]
+        in (
+            "/api/filterServerMap",
+            "/api/servermap/filterServerMap",
+            "/api/getScatterData",
+            "/api/getAgentStatusTimeline",
+        )
+        and row["java"] == row["rust"] == 200
+        and align_clocks("reference", row) == align_clocks("actual", row)
+    ):
+        row["status"] = (
+            "clock-and-order" if "filterServerMap" in row["path"] else "clock-only"
+        )
+
 counts = Counter(r["status"] for r in results)
 summary = [
     "# Live comparison",
     "",
     f"{len(results)} requests, covering {len(ui_paths)} React endpoint paths including error cases.",
     "",
-    "Java 4.0.1 and Lite, native fixture plus HTTP state transitions. Each row compares status and parsed response. Clock-only ignores numeric currentServerTime, collectorAcceptTime, lastStateUpdateTimestamp, eventTimestamp and date strings updatedAt and nextCheckAt. Order-only sorts map nodes and edges by key. ID-only ignores generated numeric number, id, templateId, templateItemId, ruleId, webhookId and webhookSendInfoId. Reference errors include expected negative tests and are never passes. IDs in braces refer to resources allocated by each backend.",
+    "Java 4.0.1 and Lite, native fixture plus HTTP state transitions. Each row compares status and parsed response. Clock-only ignores numeric currentServerTime, collectorAcceptTime, lastStateUpdateTimestamp, eventTimestamp and date strings updatedAt and nextCheckAt. Scatter timestamps and offsets are checked against transaction metadata and timeline boundaries against shutdown events. Order-only sorts map nodes and edges by key and aggregation choices by name. ID-only ignores generated numeric number, id, templateId, templateItemId, ruleId, webhookId and webhookSendInfoId. Negative checks require the expected error status and public problem fields or malformed payload markers. Stack traces, hostname, request echoes and exact mock error bodies are excluded. IDs in braces refer to resources allocated by each backend.",
     "",
     ", ".join(f"{k} {v}" for k, v in sorted(counts.items())),
     "",
@@ -553,5 +662,12 @@ args.fixture.with_name("results.json").write_text(
 )
 for case in results:
     print(case["status"], case["java"], case["rust"], case["method"], case["path"])
+if args.check and (
+    len(results) != 200
+    or counts["negative"] != 20
+    or counts["different"]
+    or counts["reference-error"]
+):
+    raise SystemExit(1)
 if args.strict and any(r["status"] != "equal" for r in results):
     raise SystemExit(1)

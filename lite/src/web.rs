@@ -75,10 +75,17 @@ mod logs;
 mod pinpoint;
 pub(crate) use login::configured;
 
+#[derive(Clone)]
+struct Problem(&'static str, String);
 async fn api_errors(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    let korean = req
+        .headers()
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("ko"));
     let uri = req.uri().clone();
     let method = req.method().to_string();
     let cross_site = req.headers().get(header::ORIGIN).is_some_and(|origin| {
@@ -101,17 +108,89 @@ async fn api_errors(
     };
     let status = result.status();
     if uri.path().starts_with("/api") && (status.is_client_error() || status.is_server_error()) {
+        let mut has_password = false;
         let mut parameters = std::collections::BTreeMap::<String, Vec<String>>::new();
         if let Ok(Query(pairs)) = Query::<Vec<(String, String)>>::try_from_uri(&uri) {
             for (key, value) in pairs {
-                if key != "password" {
+                if key == "password" {
+                    has_password = true;
+                } else {
                     parameters.entry(key).or_default().push(value);
                 }
             }
         }
-        let title = status.canonical_reason().unwrap_or("Error");
+        let mut title = status.canonical_reason().unwrap_or("Error");
+        let dynamic;
+        let parts: Vec<_> = uri.path().trim_start_matches("/api/").split('/').collect();
+        let detail = match (parts.as_slice(), method.as_str(), status) {
+            (["admin", ..], _, StatusCode::FORBIDDEN)
+                if !cross_site
+                    && std::env::var("PINPOINT_ADMIN_PASSWORD")
+                        .unwrap_or_default()
+                        .is_empty() =>
+            {
+                "Admin API is disabled. Set admin.password to enable it"
+            }
+            (["admin", ..], _, StatusCode::BAD_REQUEST)
+                if !has_password
+                    && !std::env::var("PINPOINT_ADMIN_PASSWORD")
+                        .unwrap_or_default()
+                        .is_empty() =>
+            {
+                "Missing password"
+            }
+            (["admin", ..], _, StatusCode::FORBIDDEN) if !cross_site && has_password => {
+                "Invalid password"
+            }
+            (["admin", "getInactiveAgents"], _, StatusCode::INTERNAL_SERVER_ERROR)
+                if parameters
+                    .get("durationDays")
+                    .and_then(|v| v.first()?.parse::<u32>().ok())
+                    .is_some_and(|d| d < 30) =>
+            {
+                if korean {
+                    "getInactiveAgents.durationDays: 30 이상이어야 합니다"
+                } else {
+                    "getInactiveAgents.durationDays: must be greater than or equal to 30"
+                }
+            }
+            (["agents"], "GET", StatusCode::BAD_REQUEST)
+                if !parameters.contains_key("applicationName") =>
+            {
+                "Invalid request parameters."
+            }
+            (["agents"], "GET", StatusCode::BAD_REQUEST) => {
+                "Invalid serviceType. ServiceType is required"
+            }
+            (["getAgentEvent"], "GET", StatusCode::NOT_FOUND) => "agent event not found",
+            (["alarm", rest @ ..], "GET", StatusCode::NOT_FOUND) => {
+                let mut detail = title;
+                if let Some(pair) = rest.windows(2).find(|w| w[1].parse::<u64>().is_ok()) {
+                    if let Some(resource) = ["Rule", "Channel", "Template"]
+                        .iter()
+                        .find(|r| r.eq_ignore_ascii_case(pair[0]))
+                    {
+                        title = "Alarm resource not found";
+                        dynamic = format!("{resource} not found: {}", pair[1]);
+                        detail = &dynamic;
+                    }
+                }
+                detail
+            }
+            (["user"], "GET", StatusCode::INTERNAL_SERVER_ERROR) => {
+                "This api need to collect condition for search."
+            }
+            (["transaction", "traceCallTree"], "GET", StatusCode::NOT_FOUND) => {
+                "No static resource api/transaction/traceCallTree."
+            }
+            _ => title,
+        };
+        let (title, detail) = result
+            .extensions()
+            .get::<Problem>()
+            .map_or((title, detail), |p| (p.0, p.1.as_str()));
         let body = serde_json::json!({"type":"about:blank","title":title,"status":status.as_u16(),
-            "detail":title,"instance":uri.path(),"method":method,"parameters":parameters,
+            "detail":detail,"instance":uri.path(),"method":method,"parameters":parameters,
             "hostname":std::env::var("HOSTNAME").unwrap_or_else(|_|"localhost".to_owned())});
         *result.body_mut() = axum::body::Body::from(body.to_string());
         result.headers_mut().remove(header::CONTENT_LENGTH);
@@ -175,11 +254,8 @@ pub fn router() -> Router<Db> {
                     .map_err(unavailable)
             }),
         )
-        .route(
-            "/api/errorTest/basicJsonError",
-            get(|| async { StatusCode::BAD_REQUEST }),
-        )
         .layer(axum::middleware::from_fn(api_errors))
+        .route("/api/errorTest/basicJsonError",get(|| async { (StatusCode::BAD_REQUEST, Json(serde_json::json!({"timestamp":chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339(),"error":"Bad Request","status":400,"message":"basicJsonError","path":"/api/errorTest/basicJsonError"}))) }))
         .route("/api/errorTest/400requestHeader", get(header_error))
         .route("/api/errorTest/unterminatedJson", get(incomplete_json))
 }

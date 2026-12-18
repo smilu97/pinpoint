@@ -28,7 +28,7 @@ lite/parity/run.sh
 git diff --exit-code v4.0.1 -- web-frontend
 ```
 
-The Maven selection ran 145 tests with 144 passed and one skipped. The Maven launcher used JDK 21. The Java 11 toolchain path was mapped to JDK 17 on the test machine, so this run cannot certify a Java 11 runtime. The default Rust suite passed 16 tests. The remaining ignored Rust test needs Java fixtures and passed through run.sh. That test uses selected upstream classes and a mock user service. It is separate from the live replay.
+The Maven selection ran 145 tests with 144 passed and one skipped. The Maven launcher used JDK 21. The Java 11 toolchain path was mapped to JDK 17 on the test machine, so this run cannot certify a Java 11 runtime. The default Rust suite passed 17 tests. The remaining ignored Rust test needs Java fixtures and passed through run.sh. That test uses selected upstream classes and a mock user service. It is separate from the live replay.
 
 ## Live replay
 
@@ -39,25 +39,35 @@ The following prerequisites describe the integration lab. The scripts do not pro
 1. Build the Java artifacts with `./mvnw -B -ntp -T 3 -Dskip.installnodenpm -Dskip.yarn -Dskip.npm -DskipTests -Dcheckstyle.skip=true -pl web-starter,collector-starter,hbase-testcluster -am package`.
 2. Start a fresh HBase instance with the column families in hbase/scripts/hbase-create.hbase. For this run [Cluster.java](Cluster.java) started HBase MiniCluster with HDFS and ZooKeeper in a private directory and created 22 tables without region splits. Run it under JDK 17 with the schema file path as its argument. Use the web AgentStatusTimelineBuilderTest Surefire java.class.path, replace hbase-shaded-client with hbase-shaded-testing-util 2.5.15-hadoop3, prepend hbase-testcluster/target/classes and add JUnit 4, javax.annotation-api, validation-api and jaxb-api. Open java.base/java.lang and java.base/java.lang.reflect to ALL-UNNAMED. Read zk.port from that directory, and create a file named stop there to shut down.
 3. Use Redis on 16389 and MySQL 8.4 on 13369 with database pinpoint. Apply web/src/main/resources/sql/CreateTableStatement-mysql.sql and the Spring, service-module, feature-flag, alarm and otlpmetric SQL schemas. Use Kafka 3.9.1 on 19092 and Pinot 1.3.0 on 19000 with a broker on 8099. Load the repository Pinot schemas then realtime tables, including otlpmetric/pinot-tables. Set the stream broker to the in-network Kafka address, set replicasPerPartition to one and omit task and segmentPartitionConfig for the single server.
-4. Launch web-starter and collector-starter with the local profile in UTC. Set server.address to 127.0.0.1, server.port to 18080 and 18081 respectively, spring.data.redis.port, spring.datasource.hikari.jdbc-url and credentials, hbase.client.host, hbase.client.port, pinpoint.zookeeper.address and spring.pinot-datasource.pinot.jdbc-url. Use BASIC collector mode and set pinpoint.metric.kafka.bootstrap.servers. Set collector.receiver.grpc.{agent,stat,span}.bindaddress.ip to loopback and the corresponding ports to 19991, 19992 and 19993. Keep management ports separate.
-5. Start a second empty Lite instance with PINPOINT_PORT_OFFSET=20000 and PINPOINT_DB pointing to a fresh private SQLite file. The harness expects HTTP on 28080 and native services on 29991 through 29993. Leave authentication and outbound delivery disabled in the isolated lab.
+4. Launch web-starter and collector-starter with the local profile in UTC. Set server.address to 127.0.0.1, server.port to 18080 and 18081 respectively, spring.data.redis.port, spring.datasource.hikari.jdbc-url and credentials, hbase.client.host, hbase.client.port, pinpoint.zookeeper.address and spring.pinot-datasource.pinot.jdbc-url. Use BASIC collector mode and set pinpoint.metric.kafka.bootstrap.servers. Set collector.receiver.grpc.{agent,stat,span}.bindaddress.ip to loopback and the corresponding ports to 19991, 19992 and 19993. Keep management ports separate. On Docker Desktop, the tested JDBC URL was `jdbc:pinot://127.0.0.1:19000?brokers=127.0.0.1:8099` so the JVM could reach the published broker port.
+5. Start a second empty Lite instance with PINPOINT_DEMO=false, PINPOINT_PORT_OFFSET=20000 and PINPOINT_DB pointing to a fresh private SQLite file. The harness expects HTTP on 28080 and native services on 29991 through 29993. Leave authentication and outbound delivery disabled in the isolated lab.
 
 From the repository root, use Python 3.12 with grpcio and grpcio-tools installed.
 
 ```sh
 work=$(mktemp -d)
 python3 -m grpc_tools.protoc -I grpc/grpc-idl/proto --python_out="$work" --grpc_python_out="$work" grpc/grpc-idl/proto/v1/*.proto
-PYTHONPATH="$work" python3 lite/parity/feed.py >"$work/feed.json"
+PYTHONPATH="$work" python3 lite/parity/feed.py --annotations >"$work/feed.json"
 # Wait until the Java span and Inspector samples are visible.
-PYTHONPATH="$work" python3 lite/parity/live.py "$work/feed.json"
+PYTHONPATH="$work" python3 lite/parity/live.py --check "$work/feed.json"
 cat "$work/RESULTS.md"
 ```
 
 Reuse feed.json to repeat queries against the same time window. The command responders run during the reads. Do not commit results.json. The optional --strict flag returns nonzero for every result outside exact parsed success, including the negative cases. The report compares JSON values, not byte order, HTTP headers or cookies. Normalized rows do not establish equality of ID relationships, time precision or ordering. Generated IDs are used to address the corresponding objects on each server.
 
+The `--check` option fails on unexplained differences, unexpected HTTP errors or missing cases. The annotated fixture includes root and event exceptions, Java method and line metadata, HTTP parameters, an HTTP status, a SQL statement and bind data. Its unique database destination avoids mixing events from independent replays. Clocks on different collectors need not agree. The scatter and timeline checks use each backend's own metadata and agent events.
+
+## Additional live checks
+
+Use disposable local services only. These scripts write data and the admin script removes the temporary registration it creates.
+
+- Run `python3 lite/parity/metrics.py <kafka-container>` against the same pair. The container needs the Kafka CLI in /opt/kafka/bin and a broker on localhost:9092. This publishes a mapped gauge and metadata to Kafka for Pinot, and sends OTLP JSON to Lite on 24318. It checks the dashboard definition and ten field/tag charts across AVG, SUM, LATEST, MIN and MAX. It checks time alignment, version, missing intervals and values. This tests Java web queries independently of the Java OTLP collector.
+- For the second pass set Java `ADMIN_PASSWORD` and Lite `PINPOINT_ADMIN_PASSWORD` to the same temporary secret and restart both web processes. Use `PYTHONPATH="$work" python3 lite/parity/admin.py` with that Lite variable exported. The upstream password parameter is sent in the query string. Discard the isolated server logs afterwards. The script checks ten responses, including missing and invalid passwords, inventory, minimum inactive days, registration deletion and refreshed agent and application lists.
+
 ## Findings from the recorded run
 
-- 200 requests include repeated state reads and aliases. 124 successful responses matched directly. 50 more differed only in the fields or ordering listed in the report. There were six other successful response differences and 20 Java errors. Eighteen of those errors had the same HTTP status in Lite. Error bodies can differ.
-- Four of the six differences were the status timeline, scatter and both filter-map paths. The collectors assigned their own times. The example span arrived 517 ms later in Lite and the shutdown event was 526 ms later. Filtered map node order also differed. The other two differences were feature flags and a host list containing a prior Lite-only test registration. Lite leaves usage reporting off and exposes additional UI features.
-- Java returned 404 on the React traceCallTree constant while Lite has an alias to the trace handler. The React client used transaction/trace successfully. Looking up a deleted user returned Java 500 and Lite 200 with an empty list. Java admin actions were disabled for this comparison. Successful privileged deletion is not proven by a matching 403.
-- The browser check used the unmodified React app against Lite. It exercised Server Map, View Servers, transaction details and all three trace tabs, Inspector, URL Statistic, Error Analysis, OpenTelemetry Metric, Infrastructure host charts, administration pages and the agent statistic Load action, user groups, alarm and webhook forms, installation, help, experimental settings and general preferences. It did not submit external notifications, erase agents or exhaustively exercise all controls, filters and roles on both servers.
+- Of 200 requests, 124 matched directly. Another 56 matched after accounting for generated IDs, timestamps or ordering. Twenty expected failures passed the negative checks. See [RESULTS.md](RESULTS.md) for the exact comparison rules. Independent runs can change the counts in each category.
+- Java and Lite both return 404 on the unused React traceCallTree constant and 500 on lookup of a deleted user. The React trace view uses transaction/trace. Rust omits JVM stack traces.
+- The additional 11 chart and property comparisons and 10 admin comparisons passed. The Rust suite also exercises histogram buckets, exponential histogram offsets, summary quantiles, viewer/admin cookies, expired or tampered credentials, cross-origin deletion and logout.
+- The original React client displayed the six-service map, transaction detail with resolved methods and HTTP annotations, Inspector, URL statistics, Error Analysis and populated OTLP charts against the release demo. The demo has extra features enabled and runs without login. Browser checks did not cover all interactions or an authenticated Java deployment.
+- During a two-minute local check the release demo served 480 successful reads, with one concurrent request per second to each of applications, server map, scatter and agents. The window was five minutes for OrdersGo. Pooled client p95 was 255.8 ms. The highest one-second RSS sample for the Rust process was 42.6 MiB. This excludes the six services and browser. The test machine was a Mac and the comparison stack ran during part of the check. This short run does not establish production sizing.

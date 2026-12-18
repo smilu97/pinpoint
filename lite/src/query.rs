@@ -85,9 +85,13 @@ pub fn trace(c: &Connection, id: String) -> anyhow::Result<Value> {
     )?;
     // Resolve method names at read time since metadata can arrive after the span.
     let mut api = c.prepare(
-        "SELECT json_extract(payload,'$.api_info') FROM metadata
+        "SELECT payload FROM metadata
          WHERE session=? AND kind='api' AND id=?",
     )?;
+    let mut sql = c.prepare(
+        "SELECT json_extract(payload,'$.sql') FROM metadata WHERE session=? AND kind=? AND id=?",
+    )?;
+    const LABELS: &[(i64, &str)] = include!(concat!(env!("OUT_DIR"), "/labels.rs"));
     let mut strings = c.prepare("SELECT json_extract(payload,'$.string_value') FROM metadata WHERE session=? AND kind='string' AND id=?")?;
     for span in &mut spans {
         let Some(session) = span["session"].take().as_str().map(str::to_owned) else {
@@ -102,7 +106,70 @@ pub fn trace(c: &Connection, id: String) -> anyhow::Result<Value> {
                 continue;
             };
             for group in groups {
-                let mut resolve = |data: &mut Value| -> rusqlite::Result<()> {
+                let mut resolve = |data: &mut Value| -> anyhow::Result<()> {
+                    if let Some(id) = data["api_id"].as_i64() {
+                        if let Some(raw) = api
+                            .query_row(params![session, id.to_string()], |r| r.get::<_, String>(0))
+                            .optional()?
+                        {
+                            let mut meta: Value = serde_json::from_str(&raw)?;
+                            data["method"] = meta["api_info"].take();
+                            data["apiMeta"] = meta;
+                        }
+                    }
+                    let mut details = vec![];
+                    for item in data["annotation"].as_array().into_iter().flatten() {
+                        let Some(key) = item["key"].as_i64() else {
+                            continue;
+                        };
+                        let Some(v) = item["value"]["field"]
+                            .as_object()
+                            .and_then(|m| m.values().next())
+                        else {
+                            continue;
+                        };
+                        if key == 20 || key == 25 {
+                            let (kind, id) = if key == 20 {
+                                ("sql", v["int_value"].to_string())
+                            } else {
+                                let Some(bytes) = v["bytes_value"].as_array() else {
+                                    continue;
+                                };
+                                (
+                                    "sql_uid",
+                                    hex::encode(
+                                        bytes
+                                            .iter()
+                                            .filter_map(|b| b.as_u64().map(|n| n as u8))
+                                            .collect::<Vec<_>>(),
+                                    ),
+                                )
+                            };
+                            if let Some(text) = sql
+                                .query_row(params![session, kind, id], |r| r.get::<_, String>(0))
+                                .optional()?
+                            {
+                                details.push((21, json!(["SQL", text])));
+                            }
+                            if let Some(bind) =
+                                v["string_value2"].as_str().filter(|v| !v.is_empty())
+                            {
+                                details.push((24, json!(["SQL-BindValue", bind])));
+                            }
+                        } else if let Some((_, label)) = LABELS.iter().find(|(id, _)| *id == key) {
+                            let text = if let Some(text) = v.as_str() {
+                                text.to_owned()
+                            } else {
+                                v.to_string()
+                            };
+                            details.push((key, json!([label, text])));
+                        }
+                    }
+                    if !details.is_empty() {
+                        details.sort_by_key(|d| d.0);
+                        data["details"] =
+                            Value::Array(details.into_iter().map(|(_, row)| row).collect());
+                    }
                     if let Some(id) = data["exception_info"]["int_value"].as_i64() {
                         data["exceptionClass"] = json!(strings
                             .query_row(params![session, id.to_string()], |r| r.get::<_, String>(0))
@@ -114,12 +181,6 @@ pub fn trace(c: &Connection, id: String) -> anyhow::Result<Value> {
                 if let Some(events) = group["span_event"].as_array_mut() {
                     for event in events {
                         resolve(event)?;
-                        let name = api
-                            .query_row(params![session, event["api_id"].to_string()], |row| {
-                                row.get::<_, String>(0)
-                            })
-                            .optional()?;
-                        event["method"] = json!(name);
                     }
                 }
             }

@@ -170,7 +170,7 @@ fn require_admin(q: &Params, admin: Role) -> Result<(), StatusCode> {
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or(StatusCode::FORBIDDEN)?;
-    if param(q, "password") != Some(&secret) {
+    if q.get("password").ok_or(StatusCode::BAD_REQUEST)? != &secret {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
@@ -192,8 +192,10 @@ async fn admin_map(
     let days = param(&q, "durationDays")
         .unwrap_or("30")
         .parse::<u32>()
-        .map_err(|_| StatusCode::BAD_REQUEST)?
-        .max(30);
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if inactive && days < 30 {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     let cutoff = now() - i64::from(days) * 86400000;
     let result=db.write(move|c|{
         let mut map=BTreeMap::<String,Vec<Value>>::new();
@@ -364,7 +366,8 @@ async fn items(
         kind.to_owned()
     };
     if method == Method::GET {
-        return db
+        let by_user_id = kind == "user" && param(&q, "userId").is_some();
+        let result = db
             .read(move |c| {
                 let mut values = load(c, &svc, &kind)?;
                 match kind.as_str() {
@@ -428,11 +431,15 @@ async fn items(
                         }
                     }
                 }
-                Ok(json!(values))
+                Ok(values)
             })
             .await
-            .map(Json)
-            .map_err(unavailable);
+            .map_err(unavailable)?;
+        // UserController wraps a missing user in List.of(null) and reports 500.
+        if by_user_id && result.is_empty() {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        return Ok(Json(Value::Array(result)));
     }
     let Json(mut v) = body.ok_or(StatusCode::BAD_REQUEST)?;
     if !v.is_object() {

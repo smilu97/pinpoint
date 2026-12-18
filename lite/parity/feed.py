@@ -3,6 +3,7 @@
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from v1 import Service_pb2_grpc as rpc
 from v1 import Span_pb2 as spans
@@ -14,6 +15,7 @@ app = "PairApp" + str(time.time_ns())[-7:]
 now = int(time.time() * 1000)
 start = now - 60000
 agent = "pair-" + str(start)
+destination = "orders-db-" + str(start)
 tx = spans.PTransactionId(agentId=agent, agentStartTime=start, sequence=1)
 info = stats.PAgentInfo(
     hostname="fixture",
@@ -55,12 +57,28 @@ span = spans.PSpan(
             serviceType=2101,
             nextEvent=spans.PNextEvent(
                 messageEvent=spans.PMessageEvent(
-                    nextSpanId=-1, destinationId="orders-db", endPoint="db:3306"
+                    nextSpanId=-1, destinationId=destination, endPoint="db:3306"
                 )
             ),
         )
     ],
 )
+annotations = "--annotations" in sys.argv
+if annotations:
+    span.err = 1
+    span.exceptionInfo.intValue = 13
+    span.exceptionInfo.stringValue.value = "root"
+    span.apiId = 11
+    span.annotation.add(key=46).value.intValue = 200
+    span.annotation.add(key=41).value.stringValue = "id=7"
+    event = span.spanEvent[0]
+    event.apiId = 12
+    sql = event.annotation.add(key=20).value.intStringStringValue
+    sql.intValue = 17
+    sql.stringValue2.value = "7"
+    event.exceptionInfo.intValue = 13
+    event.exceptionInfo.stringValue.value = "bad value"
+
 batch = spans.PSpanMessageBatch(span=[spans.PSpanMessage(span=span)])
 meta = [
     ("agentid", agent),
@@ -69,7 +87,9 @@ meta = [
     ("starttime", str(start)),
     ("servicetype", "1001"),
 ]
-for offset in (10000, 20000):
+
+
+def feed(offset):
 
     def channel(port, offset=offset):
         return grpc.insecure_channel("127.0.0.1:" + str(port + offset))
@@ -88,16 +108,53 @@ for offset in (10000, 20000):
 
         pings = client.PingSession(heartbeats(), metadata=meta, timeout=10)
         next(pings)
+        if annotations:
+            metadata = rpc.MetadataStub(a)
+            for send, data in [
+                (
+                    metadata.RequestApiMetaData,
+                    spans.PApiMetaData(
+                        apiId=11,
+                        apiInfo="demo.controller.OrderController.checkout(java.lang.String)",
+                        line=23,
+                    ),
+                ),
+                (
+                    metadata.RequestApiMetaData,
+                    spans.PApiMetaData(
+                        apiId=12, apiInfo="java.sql.PreparedStatement.executeQuery()"
+                    ),
+                ),
+                (
+                    metadata.RequestStringMetaData,
+                    spans.PStringMetaData(
+                        stringId=13, stringValue="java.sql.SQLException"
+                    ),
+                ),
+                (
+                    metadata.RequestSqlMetaData,
+                    spans.PSqlMetaData(
+                        sqlId=17, sql="select * from orders where id = ?"
+                    ),
+                ),
+            ]:
+                if not send(data, metadata=meta, timeout=10).success:
+                    raise RuntimeError(data)
         result = rpc.SpanStub(c).SendSpanBatch(batch, metadata=meta, timeout=10)
         if result.partial_success.rejected_spans:
             raise RuntimeError(result)
         rpc.StatStub(b).SendAgentStat(iter([point]), metadata=meta, timeout=10)
         list(pings)
+
+
+with ThreadPoolExecutor(max_workers=2) as workers:
+    list(workers.map(feed, (10000, 20000)))
 print(
     json.dumps(
         {
             "application": app,
             "agent": agent,
+            "destination": destination,
             "start": start,
             "now": now,
             "trace": f"{agent}^{start}^1",

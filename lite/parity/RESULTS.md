@@ -2,33 +2,33 @@
 
 200 requests, covering 69 React endpoint paths including error cases.
 
-Java 4.0.1 and Lite, native fixture plus HTTP state transitions. Each row compares status and parsed response. Clock-only ignores numeric currentServerTime, collectorAcceptTime, lastStateUpdateTimestamp, eventTimestamp and date strings updatedAt and nextCheckAt. Order-only sorts map nodes and edges by key. ID-only ignores generated numeric number, id, templateId, templateItemId, ruleId, webhookId and webhookSendInfoId. Reference errors include expected negative tests and are never passes. IDs in braces refer to resources allocated by each backend.
+Java 4.0.1 and Lite, native fixture plus HTTP state transitions. Each row compares status and parsed response. Clock-only ignores numeric currentServerTime, collectorAcceptTime, lastStateUpdateTimestamp, eventTimestamp and date strings updatedAt and nextCheckAt. Scatter timestamps and offsets are checked against transaction metadata and timeline boundaries against shutdown events. Order-only sorts map nodes and edges by key and aggregation choices by name. ID-only ignores generated numeric number, id, templateId, templateItemId, ruleId, webhookId and webhookSendInfoId. Negative checks require the expected error status and public problem fields or malformed payload markers. Stack traces, hostname, request echoes and exact mock error bodies are excluded. IDs in braces refer to resources allocated by each backend.
 
-clock-only 19, different 6, equal 124, id-and-clock 6, id-only 17, order-only 8, reference-error 20
+clock-and-order 2, clock-only 22, equal 124, id-and-clock 6, id-only 17, negative 20, order-only 9
 
 |Result|Java|Rust|Method|Path|
 |---|---|---|---|---|
 |clock-only|200|200|GET|/api-public/serverTime|
-|reference-error|403|403|GET|/api/admin/agentIdMap|
-|reference-error|403|403|GET|/api/admin/duplicateAgentIdMap|
-|reference-error|403|403|GET|/api/admin/getInactiveAgents|
+|negative|403|403|GET|/api/admin/agentIdMap|
+|negative|403|403|GET|/api/admin/duplicateAgentIdMap|
+|negative|403|403|GET|/api/admin/getInactiveAgents|
 |clock-only|200|200|GET|/api/agentNames/overview|
 |clock-only|200|200|GET|/api/agents|
 |clock-only|200|200|GET|/api/agents/overview|
 |clock-only|200|200|GET|/api/agents/statistics|
 |equal|200|200|GET|/api/alarm/channel|
-|reference-error|404|404|GET|/api/alarm/channel/rule/1|
-|reference-error|404|404|GET|/api/alarm/channel/template/1|
-|reference-error|404|404|GET|/api/alarm/channel/1|
-|equal|200|200|GET|/api/alarm/datasources|
+|negative|404|404|GET|/api/alarm/channel/rule/1|
+|negative|404|404|GET|/api/alarm/channel/template/1|
+|negative|404|404|GET|/api/alarm/channel/1|
+|order-only|200|200|GET|/api/alarm/datasources|
 |equal|200|200|GET|/api/alarm/metrics|
 |equal|200|200|GET|/api/alarm/rule|
-|reference-error|404|404|GET|/api/alarm/rule/1|
-|reference-error|404|404|GET|/api/alarm/rule/1/history|
-|reference-error|404|404|GET|/api/alarm/rule/1/state|
+|negative|404|404|GET|/api/alarm/rule/1|
+|negative|404|404|GET|/api/alarm/rule/1/history|
+|negative|404|404|GET|/api/alarm/rule/1/state|
 |equal|200|200|GET|/api/alarm/template|
 |equal|200|200|GET|/api/alarm/template-presets|
-|reference-error|404|404|GET|/api/alarm/template/1|
+|negative|404|404|GET|/api/alarm/template/1|
 |equal|200|200|GET|/api/alarmRule|
 |equal|200|200|GET|/api/alarmRule/checker|
 |equal|200|200|GET|/api/application/alarmRule|
@@ -36,25 +36,25 @@ clock-only 19, different 6, equal 124, id-and-clock 6, id-only 17, order-only 8,
 |equal|200|200|GET|/api/application/webhook|
 |equal|200|200|GET|/api/application/webhookSendInfo|
 |equal|200|200|GET|/api/applications|
-|different|200|200|GET|/api/configuration|
-|reference-error|400|400|GET|/api/errorTest/400requestHeader|
-|reference-error|400|400|GET|/api/errorTest/basicJsonError|
-|reference-error|500|500|GET|/api/errorTest/unterminatedJson|
+|equal|200|200|GET|/api/configuration|
+|negative|400|400|GET|/api/errorTest/400requestHeader|
+|negative|400|400|GET|/api/errorTest/basicJsonError|
+|negative|500|500|GET|/api/errorTest/unterminatedJson|
 |equal|200|200|GET|/api/errors/chart|
 |equal|200|200|GET|/api/errors/errorList|
 |equal|200|200|GET|/api/errors/errorList/groupBy|
 |equal|200|200|GET|/api/errors/groups|
 |equal|200|200|GET|/api/errors/transactionInfo|
-|different|200|200|GET|/api/filterServerMap|
-|reference-error|404|404|GET|/api/getAgentEvent|
+|clock-and-order|200|200|GET|/api/filterServerMap|
+|negative|404|404|GET|/api/getAgentEvent|
 |clock-only|200|200|GET|/api/getAgentEvents|
 |clock-only|200|200|GET|/api/getAgentInfo|
 |equal|200|200|GET|/api/getAgentInstallationInfo|
 |equal|200|200|GET|/api/getAgentStat/apdexScore/chart|
 |clock-only|200|200|GET|/api/getAgentStatus|
-|different|200|200|GET|/api/getAgentStatusTimeline|
+|clock-only|200|200|GET|/api/getAgentStatusTimeline|
 |equal|200|200|GET|/api/getApdexScore|
-|different|200|200|GET|/api/getApplicationHostInfo|
+|equal|200|200|GET|/api/getApplicationHostInfo|
 |equal|200|200|GET|/api/getApplicationStat/apdexScore/chart|
 |clock-only|200|200|GET|/api/getDetailedAgentInfo|
 |equal|200|200|GET|/api/getLink/histogramData|
@@ -63,14 +63,14 @@ clock-only 19, different 6, equal 124, id-and-clock 6, id-only 17, order-only 8,
 |equal|200|200|GET|/api/getResponseTimeHistogramData|
 |clock-only|200|200|GET|/api/getResponseTimeHistogramDataV2|
 |clock-only|200|200|POST|/api/getResponseTimeHistogramDataV2|
-|different|200|200|GET|/api/getScatterData|
+|clock-only|200|200|GET|/api/getScatterData|
 |equal|200|200|GET|/api/getWas/histogram|
 |equal|200|200|GET|/api/getWas/histogramData|
 |equal|200|200|GET|/api/getWas/responseStatistics|
 |equal|200|200|GET|/api/getWas/serverHistogramData|
 |equal|200|200|GET|/api/getWas/load/chart|
 |equal|200|200|GET|/api/heatmap/applicationData|
-|equal|200|200|GET|/api/heatmap/drag|
+|clock-only|200|200|GET|/api/heatmap/drag|
 |clock-only|200|200|GET|/api/histogram/statistics|
 |equal|200|200|GET|/api/histogram/statistics/links|
 |equal|200|200|GET|/api/inspector/agentStat/chart|
@@ -89,7 +89,7 @@ clock-only 19, different 6, equal 124, id-and-clock 6, id-only 17, order-only 8,
 |equal|200|200|GET|/api/selectLatestAgentCount|
 |order-only|200|200|GET|/api/serverMap|
 |clock-only|200|200|GET|/api/serverTime|
-|different|200|200|GET|/api/servermap/filterServerMap|
+|clock-and-order|200|200|GET|/api/servermap/filterServerMap|
 |equal|200|200|GET|/api/servermap/getLinkTimeHistogramData|
 |equal|200|200|GET|/api/servermap/getResponseTimeHistogramData|
 |clock-only|200|200|GET|/api/servermap/getResponseTimeHistogramDataV2|
@@ -126,9 +126,9 @@ clock-only 19, different 6, equal 124, id-and-clock 6, id-only 17, order-only 8,
 |equal|200|200|GET|/api/v2/services|
 |equal|200|200|GET|/api/webhook|
 |equal|200|200|GET|/api/webhookSendInfo|
-|reference-error|404|200|GET|/api/transaction/traceCallTree|
-|reference-error|403|403|DELETE|/api/admin/agents|
-|reference-error|403|403|DELETE|/api/admin/applications|
+|negative|404|404|GET|/api/transaction/traceCallTree|
+|negative|403|403|DELETE|/api/admin/agents|
+|negative|403|403|DELETE|/api/admin/applications|
 |equal|200|200|POST|/api/transactionmetadata|
 |equal|200|200|POST|/api/bind|
 |equal|200|200|POST|/api/getNode/histogramData|
@@ -154,7 +154,7 @@ clock-only 19, different 6, equal 124, id-and-clock 6, id-only 17, order-only 8,
 |equal|200|200|PATCH|/api/otlp/metricDef/userDefined|
 |equal|200|200|GET|/api/otlp/metricDef/userDefined|
 |equal|200|200|DELETE|/api/user|
-|reference-error|500|200|GET|/api/user|
+|negative|500|500|GET|/api/user|
 |equal|200|200|GET|/api/insertAgentCount|
 |equal|200|200|GET|/api/selectLatestAgentCount|
 |id-only|201|201|POST|/api/alarm/template|
@@ -168,9 +168,9 @@ clock-only 19, different 6, equal 124, id-and-clock 6, id-only 17, order-only 8,
 |id-and-clock|200|200|GET|/api/alarm/rule/{rule}/state|
 |equal|200|200|GET|/api/alarm/rule/{rule}/history|
 |equal|200|200|PATCH|/api/alarm/rule/{rule}|
-|reference-error|400|400|POST|/api/alarm/channel/rule/{rule}/{channel}|
+|negative|400|400|POST|/api/alarm/channel/rule/{rule}/{channel}|
 |equal|200|200|GET|/api/alarm/channel/rule/{rule}|
-|reference-error|400|400|DELETE|/api/alarm/channel/rule/{rule}/{channel}|
+|negative|400|400|DELETE|/api/alarm/channel/rule/{rule}/{channel}|
 |equal|201|201|POST|/api/alarm/channel/template/{template}/{channel}|
 |id-and-clock|200|200|GET|/api/alarm/channel/template/{template}|
 |equal|204|204|DELETE|/api/alarm/channel/template/{template}/{channel}|

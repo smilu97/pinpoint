@@ -126,7 +126,8 @@ fn metrics(tx: &Transaction, req: ExportMetricsServiceRequest) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("missing metric data"))?;
                 let mut info = json!({"metric":m,"resource":group.resource,"scope":scope.scope,
                     "application": label(&group.resource,"service.name").unwrap_or_else(||service.clone()),
-                    "agent": label(&group.resource,"service.instance.id"),
+                    "agent": label(&group.resource,"pinpoint.agentId").or_else(||label(&group.resource,"service.instance.id")),
+                    "version":label(&group.resource,"pinpoint.metric.version").unwrap_or_default(),
                     "host":label(&group.resource,"host.name")});
                 let (kind, temporality, monotonic) = match &data {
                     Data::Gauge(_) => ("gauge", 0, false),
@@ -245,7 +246,7 @@ fn normalize_numbers(v: &mut serde_json::Value, key: &str) -> Result<()> {
             for (k, item) in map {
                 let context =
                     if k == "dataPoints" && matches!(key, "summary" | "exponentialHistogram") {
-                        "numericTimes"
+                        key
                     } else {
                         k
                     };
@@ -254,7 +255,28 @@ fn normalize_numbers(v: &mut serde_json::Value, key: &str) -> Result<()> {
         }
         Value::Array(items) => {
             for item in items {
-                if key == "numericTimes" {
+                if matches!(key, "summary" | "exponentialHistogram") {
+                    // These generated point types lack serde(default).
+                    use opentelemetry_proto::tonic::metrics::v1::{
+                        ExponentialHistogramDataPoint, SummaryDataPoint,
+                    };
+                    let defaults = if key == "summary" {
+                        json!(SummaryDataPoint::default())
+                    } else {
+                        json!(ExponentialHistogramDataPoint::default())
+                    };
+                    let map = item
+                        .as_object_mut()
+                        .ok_or_else(|| anyhow::anyhow!("invalid data point"))?;
+                    for (k, v) in defaults.as_object().unwrap() {
+                        map.entry(k).or_insert_with(|| v.clone());
+                    }
+                    for side in ["positive", "negative"] {
+                        if let Some(bucket) = map.get_mut(side).and_then(Value::as_object_mut) {
+                            bucket.entry("offset").or_insert(json!(0));
+                            bucket.entry("bucketCounts").or_insert(json!([]));
+                        }
+                    }
                     for field in ["timeUnixNano", "startTimeUnixNano"] {
                         if let Some(Value::String(ns)) = item.get(field) {
                             item[field] = json!(ns.parse::<u64>()?);

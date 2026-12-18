@@ -10,6 +10,7 @@ async fn time() -> Json<Value> {
     Json(json!({"currentServerTime":now()}))
 }
 async fn config() -> Json<Value> {
+    let demo = std::env::var("PINPOINT_DEMO").as_deref() == Ok("true");
     let mut v = json!({"version":"4.0.1","openSource":true});
     for key in [
         "webhookEnable",
@@ -27,21 +28,12 @@ async fn config() -> Json<Value> {
         "showInspector",
         "showHeatmap",
     ] {
-        v[key] = json!(matches!(
-            key,
-            "showInspector"
-                | "showApplicationStat"
-                | "editUserInfo"
-                | "webhookEnable"
-                | "showActiveThread"
-                | "showActiveThreadDump"
-                | "showSystemMetric"
-                | "showOtlpMetric"
-                | "showUrlStat"
-                | "showExceptionTrace"
-                | "showHeatmap"
-                | "enableServerMapRealTime"
-        ));
+        // These flags describe the stock UI. Lite has no usage reporting client.
+        v[key] = json!(match key {
+            "webhookEnable" | "enableServerMapRealTime" | "showApplicationStat" => demo,
+            "sendUsage" | "showStackTraceOnError" => !demo,
+            _ => true,
+        });
     }
     for (key, label) in [
         (
@@ -87,7 +79,7 @@ async fn config() -> Json<Value> {
         v[format!("periodInterval.{key}")] = json!(periods);
     }
     v["experimental.enableServiceMap.value"] =
-        json!(std::env::var("PINPOINT_SERVICE_MAP").as_deref() == Ok("true"));
+        json!(std::env::var("PINPOINT_SERVICE_MAP").map_or(!demo, |v| v == "true"));
     v["experimental.enableServerMapRealTime.value"] = json!(true);
     Json(v)
 }
@@ -140,11 +132,11 @@ async fn applications(
              UNION SELECT json_extract(session,'$[1]'),coalesce(json_extract(payload,'$.service_type'),0)
              FROM metadata WHERE kind='agent' AND (?1 IS NULL OR json_extract(session,'$[0]')=?1)
              UNION SELECT DISTINCT json_extract(payload,'$.application'),0 FROM metrics m
-             WHERE json_extract(payload,'$.kind') IS NOT NULL AND json_extract(payload,'$.application') IS NOT NULL AND (?1 IS NULL OR m.service=?1)
+             WHERE ?2 AND json_extract(payload,'$.kind') IS NOT NULL AND json_extract(payload,'$.application') IS NOT NULL AND (?1 IS NULL OR m.service=?1)
              AND NOT EXISTS(SELECT 1 FROM spans s WHERE s.application=json_extract(m.payload,'$.application') AND (?1 IS NULL OR s.service=?1))
              AND NOT EXISTS(SELECT 1 FROM metadata a WHERE a.kind='agent' AND json_extract(a.session,'$[1]')=json_extract(m.payload,'$.application')
                AND (?1 IS NULL OR json_extract(a.session,'$[0]')=?1)) ORDER BY 1,2")?;
-            let rows = stmt.query_map([service], |r| {
+            let rows = stmt.query_map(rusqlite::params![service,std::env::var("PINPOINT_DEMO").as_deref()==Ok("true")], |r| {
                 let code: i64 = r.get(1)?;
                 Ok(json!({"applicationName":r.get::<_,String>(0)?,"code":code,"serviceType":kind(code)}))
             })?;
@@ -281,8 +273,9 @@ struct Search {
     filter: Option<String>,
     #[serde(skip)]
     service: Option<String>,
-    #[serde(default, alias = "application")]
+    #[serde(default)]
     application_name: String,
+    application: Option<String>,
     service_type_name: Option<String>,
     service_type_code: Option<i64>,
     from_application_name: Option<String>,
@@ -386,7 +379,7 @@ impl Stats {
             }
             series.push(json!({"key":key,"values":values}));
         }
-        json!({"totalCount":total,"slowCount":slow,"errorCount":error,"hasAlert":false,
+        json!({"totalCount":total,"slowCount":slow,"errorCount":error,"hasAlert":error>0 && error as f64 / total as f64 >= 0.1,
             "histogram":histogram,"timeSeriesHistogram":series,
             "responseStatistics":{"Tot":total,"Sum":self.sum,"Avg":self.sum/total.max(1) as i64,"Max":self.max},
             "apdex":{"apdexScore":((fast+normal/2)*1000/total.max(1)) as f64/1000.,
@@ -477,6 +470,9 @@ async fn search(
     headers: axum::http::HeaderMap,
     Query(mut q): Query<Search>,
 ) -> Api {
+    if q.application_name.is_empty() {
+        q.application_name = q.application.take().unwrap_or_default();
+    }
     let bad = StatusCode::BAD_REQUEST;
     q.service = service_header(&headers)?;
     if uri.path().contains("/getLink") {
@@ -926,6 +922,9 @@ fn query_range(
                 let mut view = v.view(k, n);
                 if q.filter.is_none() && !details {
                     view.as_object_mut().unwrap().remove("timeSeriesHistogram");
+                    if view["nodeCategory"] == "SERVER" {
+                        view["instanceErrorCount"] = json!(0);
+                    }
                 }
                 if q.filter.is_some() || details {
                     add_agents(c, &mut view, v, n, q.service.as_deref())?;

@@ -133,24 +133,108 @@ async fn hosts(
     .map(Json)
     .map_err(unavailable)
 }
-fn tags(a: &Value) -> String {
-    a.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|kv| {
-            let key = kv["key"].as_str()?;
-            let v = kv["value"].as_object()?.values().next()?;
-            Some(format!(
-                "{key}={}",
-                v.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string())
-            ))
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+fn tags(v: &Value) -> String {
+    let mut tags = BTreeMap::new();
+    for attrs in [&v["resource"]["attributes"], &v["point"]["attributes"]] {
+        for kv in attrs.as_array().into_iter().flatten() {
+            let Some(key) = kv["key"].as_str() else {
+                continue;
+            };
+            if matches!(
+                key,
+                "service.name"
+                    | "service.namespace"
+                    | "pinpoint.agentId"
+                    | "pinpoint.metric.version"
+            ) {
+                continue;
+            }
+            if let Some(value) = kv["value"].as_object().and_then(|m| m.values().next()) {
+                tags.insert(
+                    key,
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string()),
+                );
+            }
+        }
+    }
+    tags.into_iter()
+        .map(|(k, v)| format!("{k}:{v}"))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+// Mirrors OtlpMetricDataMapper. Keep the original OTLP name in SQLite.
+fn dimensions<'a>(name: &'a str, v: &Value) -> (&'a str, &'a str, &'a str) {
+    let (path, field) = match name.rsplit_once('.') {
+        Some((p, f)) if p.contains('.') && matches!(v["kind"].as_str(), Some("gauge" | "sum")) => {
+            (p, f)
+        }
+        _ => (name, "emptyField"),
+    };
+    let (group, metric) = path.rsplit_once('.').unwrap_or((path, "emptyMetric"));
+    (group, metric, field)
+}
+fn samples(v: &Value, field: &str, value: Option<f64>) -> BTreeMap<String, f64> {
+    let point = &v["point"];
+    let number = |x: &Value| {
+        x.as_f64()
+            .or_else(|| x.as_str()?.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+    };
+    let mut out = BTreeMap::new();
+    if let Some(value) = value {
+        out.insert(field.to_owned(), value);
+        return out;
+    }
+    for key in ["sum", "count", "min", "max", "scale", "zeroCount"] {
+        if let Some(n) = number(&point[key]) {
+            out.insert(key.to_owned(), n);
+        }
+    }
+    if let Some(values) = point["quantileValues"].as_array() {
+        out.insert("numQuantiles".into(), values.len() as f64);
+        for q in values {
+            if let (Some(p), Some(n)) = (number(&q["quantile"]), number(&q["value"])) {
+                out.insert(format!("p{}", (100. * p).round() as i64), n);
+            }
+        }
+    }
+    if let (Some(counts), Some(bounds)) = (
+        point["bucketCounts"].as_array(),
+        point["explicitBounds"].as_array(),
+    ) {
+        if counts.len() == bounds.len() + 1 {
+            out.insert("numBuckets".into(), counts.len() as f64);
+            let mut lower = "-Inf".to_string();
+            for (i, x) in counts.iter().enumerate() {
+                let upper = bounds
+                    .get(i)
+                    .map_or_else(|| "+Inf".into(), Value::to_string);
+                if let Some(n) = number(x) {
+                    out.insert(format!("({lower}, {upper}]"), n);
+                }
+                lower = upper;
+            }
+        }
+    }
+    for (side, title, sign) in [("positive", "Positive", "+"), ("negative", "Negative", "-")] {
+        if let Some(counts) = point[side]["bucketCounts"].as_array() {
+            out.insert(format!("num{title}Buckets"), counts.len() as f64);
+            out.insert(
+                format!("{side}BucketsOffset"),
+                number(&point[side]["offset"]).unwrap_or_default(),
+            );
+            for (i, x) in counts.iter().enumerate() {
+                if let Some(n) = number(x) {
+                    out.insert(format!("{sign}{i}"), n);
+                }
+            }
+        }
+    }
+    out
 }
 async fn properties(
     OriginalUri(uri): OriginalUri,
@@ -164,32 +248,31 @@ async fn properties(
         .ok_or(StatusCode::BAD_REQUEST)?
         .clone();
     db.read(move |c| {
-        let mut st = c.prepare("SELECT DISTINCT coalesce(json_extract(payload,'$.scope.name'),''),name,coalesce(json_extract(payload,'$.metric.unit'),''),coalesce(json_extract(payload,'$.point.attributes'),'[]'),json_extract(payload,'$.kind') FROM metrics WHERE json_extract(payload,'$.kind') IS NOT NULL AND coalesce(json_extract(payload,'$.application'),service)=?1 AND (?2 IS NULL OR service=?2) AND (?3 IS NULL OR json_extract(payload,'$.agent')=?3)")?;
-        let mut rows = st.query(params![app, svc,param(&q,"agentId")])?;
-        let mut by_metric = BTreeMap::new();
-        while let Some(r) = rows.next()? {
-            let key = (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(4)?);
-            by_metric
-                .entry(key)
-                .or_insert_with(BTreeSet::new)
-                .insert(tags(&serde_json::from_str(&r.get::<_, String>(3)?)?));
+        let mut st=c.prepare("SELECT name,value,payload FROM metrics WHERE json_extract(payload,'$.kind') IS NOT NULL AND coalesce(json_extract(payload,'$.application'),service)=?1 AND (?2 IS NULL OR service=?2) AND (?3 IS NULL OR json_extract(payload,'$.agent')=?3)")?;
+        let mut rows=st.query(params![app,svc,param(&q,"agentId")])?;
+        let mut by_metric=BTreeMap::new();
+        while let Some(r)=rows.next()?{
+            let v:Value=serde_json::from_str(&r.get::<_,String>(2)?)?;
+            let (scope,name,field)=dimensions(r.get_ref(0)?.as_str()?,&v);
+            let unit=v["metric"]["unit"].as_str().unwrap_or_default();
+            let cluster=by_metric.entry((scope.to_owned(),name.to_owned())).or_insert_with(BTreeMap::new);
+            let fields=cluster.entry(tags(&v)).or_insert_with(BTreeMap::new);
+            for key in samples(&v,field,r.get(1)?).into_keys(){fields.insert(key,unit.to_owned());}
         }
-        let mut groups = BTreeMap::new();
-        for ((scope, name, unit, kind), labels) in by_metric {
-            let fields = if matches!(kind.as_str(), "sum" | "gauge") {
-                vec!["value"]
-            } else {
-                vec!["count", "sum", "min", "max"]
-            };
-            let tags: Vec<_> = labels
-                .iter()
-                .map(|tag| json!({"tagGroup":tag,"fieldAndUnitList":fields.iter().map(|k|json!({"fieldName":k,"unit":unit})).collect::<Vec<_>>()}))
-                .collect();
-            let columns: Vec<_> = fields.iter().map(|k| json!({"fieldName":k,"unit":unit,"tagGroupList":labels})).collect();
-            groups
-                .entry(if scope.is_empty() { "default".into() } else { scope })
-                .or_insert_with(Vec::new)
-                .push(json!({"metricName":name,"tagClusterList":tags,"fieldClusterList":columns}));
+        let mut groups=BTreeMap::new();
+        for ((scope,name),labels) in by_metric {
+            let mut columns=BTreeMap::new();
+            let mut tags=vec![];
+            for (label,fields) in &labels{
+                let mut items=vec![];
+                for (field,unit) in fields{
+                    items.push(json!({"fieldName":field,"unit":unit}));
+                    columns.entry((field,unit)).or_insert_with(Vec::new).push(label);
+                }
+                tags.push(json!({"tagGroup":label,"fieldAndUnitList":items}));
+            }
+            let columns:Vec<_>=columns.into_iter().map(|((k,u),labels)|json!({"fieldName":k,"unit":u,"tagGroupList":labels})).collect();
+            groups.entry(scope).or_insert_with(Vec::new).push(json!({"metricName":name,"tagClusterList":tags,"fieldClusterList":columns}));
         }
         if uri.path().ends_with("/metricGroups"){return Ok(json!(groups.keys().collect::<Vec<_>>()));}
         if uri.path().ends_with("/metrics")||uri.path().ends_with("/tags"){
@@ -276,7 +359,7 @@ async fn old_chart(
     let Json(data) = data_post(state, headers, Json(json!(q))).await?;
     let fields:Vec<_>=data["metricValues"].as_array().unwrap().iter().map(|v|json!({"fieldName":v["legendName"],"values":v["values"],"description":"","unit":data["unit"],"chartType":data["chartType"],"version":"","aggregationTemporality":"","summary":{}})).collect();
     Ok(Json(
-        json!({"fields":fields,"timestamp":data["timestamp"],"description":""}),
+        json!({"fields":fields,"timestamp":if fields.is_empty(){json!([])}else{data["timestamp"].clone()},"description":""}),
     ))
 }
 async fn data_get(
@@ -343,18 +426,25 @@ fn series(
         .clamp(1, 86400)
         * 1000;
     let step = step.max((to - from) / 2000);
-    let mut st = c.prepare("SELECT time_ns/1000000,value,payload FROM metrics WHERE name=?1 AND time_ns BETWEEN ?2 AND ?3
+    let mut st = c.prepare("SELECT time_ns/1000000,value,payload,name FROM metrics WHERE (name=?1 OR name=?7 OR substr(name,1,length(?7)+1)=?7||'.') AND time_ns BETWEEN ?2 AND ?3
         AND json_extract(payload,'$.kind') IS NOT NULL AND coalesce(json_extract(payload,'$.application'),service)=?4
         AND (?5 IS NULL OR service=?5) AND (?6 IS NULL OR json_extract(payload,'$.agent')=?6) ORDER BY time_ns")?;
+    let group = param(q, "metricGroupName").unwrap_or_default();
+    let prefix = if q["metricName"] == "emptyMetric" {
+        group.to_owned()
+    } else {
+        format!("{group}.{}", q["metricName"])
+    };
     let mut rows = st.query(params![
         q["metricName"],
         from * 1000000,
         to * 1000000,
         q["applicationName"],
         svc,
-        param(q, "agentId")
+        param(q, "agentId"),
+        prefix
     ])?;
-    let fields: Vec<_> = match body["fieldNameList"].as_array() {
+    let mut fields: Vec<_> = match body["fieldNameList"].as_array() {
         Some(a) if !a.is_empty() => a.iter().filter_map(Value::as_str).collect(),
         Some(_) => vec!["value"],
         _ => param(q, "fieldNameList")
@@ -362,80 +452,95 @@ fn series(
             .split(',')
             .collect(),
     };
+    let primary = param(q, "primaryForFieldAndTagRelation")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if primary == "field" {
+        fields.truncate(1);
+    }
+    let selected = body["tagGroupList"].as_array().filter(|v| !v.is_empty());
     let mut unit = String::new();
-    let mut times = BTreeSet::new();
+    let aggregation = param(q, "aggregationFunction")
+        .unwrap_or("AVG")
+        .to_ascii_uppercase();
     let mut series = BTreeMap::new();
     while let Some(r) = rows.next()? {
         let v: Value = serde_json::from_str(&r.get::<_, String>(2)?)?;
-        if param(q, "metricGroupName").is_some_and(|s| {
-            s != v["scope"]["name"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default")
-        }) {
-            continue;
+        let name = r.get_ref(3)?.as_str()?;
+        let (scope, metric, mut field) = dimensions(name, &v);
+        if metric != q["metricName"] || scope != group {
+            // Previously saved dashboards use scope and the unsplit name.
+            if name != q["metricName"]
+                || (!group.is_empty() && group != v["scope"]["name"].as_str().unwrap_or("default"))
+            {
+                continue;
+            }
+            field = "value";
         }
-        unit = v["metric"]["unit"].as_str().unwrap_or("").into();
-        let tag = tags(&v["point"]["attributes"]);
-        if body["tagGroupList"]
-            .as_array()
-            .is_some_and(|l| !l.is_empty() && !l.iter().any(|x| x == &tag))
-            || param(q, "tags").is_some_and(|s| s != tag)
+        let tag = tags(&v);
+        if selected.is_some_and(|s| {
+            if primary == "tag" {
+                s[0] != tag
+            } else {
+                !s.iter().any(|x| x == &tag)
+            }
+        }) || param(q, "tags").is_some_and(|s| s != tag)
         {
             continue;
         }
-        let t = from + (r.get::<_, i64>(0)? - from) / step * step;
-        for field in &fields {
-            let sample = if *field == "value" {
-                r.get::<_, Option<f64>>(1)?
-            } else {
-                let x = &v["point"][*field];
-                x.as_f64().or_else(|| x.as_str()?.parse().ok())
-            };
-            if let Some(n) = sample {
-                times.insert(t);
-                let label = format!("{field} {tag}").trim().to_owned();
-                series
-                    .entry(label)
-                    .or_insert_with(BTreeMap::new)
-                    .entry(t)
-                    .or_insert_with(Vec::new)
-                    .push(n);
+        unit = v["metric"]["unit"].as_str().unwrap_or_default().into();
+        let t = r.get::<_, i64>(0)? / step * step;
+        let values = samples(&v, field, r.get(1)?);
+        for (key, n) in values {
+            if !fields.contains(&key.as_str())
+                && !(*fields.first().unwrap_or(&"") == "value"
+                    && (field == key || !body["fieldNameList"].is_array()))
+            {
+                continue;
             }
+
+            let label = match primary.as_str() {
+                "field" => tag.clone(),
+                "tag" => key,
+                _ => format!("{key} {tag}").trim().to_owned(),
+            };
+            let version = v["version"].as_str().unwrap_or_default().to_owned();
+            let (value, count) = series
+                .entry((label, version))
+                .or_insert_with(BTreeMap::new)
+                .entry(t)
+                .or_insert((0.0_f64, 0u64));
+            *value = match aggregation.as_str() {
+                "LATEST" => n,
+                "MIN" if *count > 0 => value.min(n),
+                "MAX" if *count > 0 => value.max(n),
+                _ => *value + n,
+            };
+            *count += 1;
         }
     }
-    if times.is_empty() && param(q, "samplingInterval").is_some() {
-        let times: Vec<_> = (from / step * step..=to).step_by(step as usize).collect();
-        let mut empty = json!({"unit":unit,"chartType":param(q,"chartType").unwrap_or("line"),"timestamp":times,"metricValues":[]});
-        if !c.query_row("SELECT EXISTS(SELECT 1 FROM metrics WHERE name=? AND json_extract(payload,'$.kind') IS NOT NULL AND coalesce(json_extract(payload,'$.application'),service)=? AND (?3 IS NULL OR service=?3) AND coalesce(json_extract(payload,'$.scope.name'),'')=?4)",params![q["metricName"],q["applicationName"],svc,param(q,"metricGroupName").unwrap_or_default()],|r|r.get::<_,bool>(0))?{
-            empty["message"]=json!("There is no metadata for the metric query.");
-        }
-        return Ok(empty);
-    }
+    let times: Vec<_> = (from / step * step..=to).step_by(step as usize).collect();
     let mut results = vec![];
-    for (name, points) in series {
+    for ((name, version), points) in series {
         let values: Vec<_> = times
             .iter()
-            .map(|t| {
-                points.get(t).map(|v| {
-                    match param(q, "aggregationFunction")
-                        .unwrap_or("AVG")
-                        .to_uppercase()
-                        .as_str()
-                    {
-                        "COUNT" => v.len() as f64,
-                        "LATEST" => *v.last().unwrap(),
-                        "SUM" => v.iter().sum(),
-                        "MAX" => v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                        "MIN" => v.iter().copied().fold(f64::INFINITY, f64::min),
-                        _ => v.iter().sum::<f64>() / v.len() as f64,
-                    }
-                })
+            .map(|t| match points.get(t) {
+                None => -1.,
+                Some((value, count)) => match aggregation.as_str() {
+                    "COUNT" => *count as f64,
+                    "SUM" | "LATEST" | "MAX" | "MIN" => *value,
+                    _ => *value / *count as f64,
+                },
             })
             .collect();
-        results.push(json!({"legendName":name,"values":values}));
+        results.push(json!({"legendName":name,"values":values,"version":version}));
     }
+    let message = if results.is_empty() {
+        "There is no metadata for the metric query."
+    } else {
+        ""
+    };
     Ok(
-        json!({"unit":unit,"chartType":param(q,"chartType").unwrap_or("line"),"timestamp":times,"metricValues":results}),
+        json!({"unit":unit,"chartType":param(q,"chartType").unwrap_or("line"),"timestamp":times,"metricValues":results,"message":message}),
     )
 }

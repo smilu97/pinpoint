@@ -196,6 +196,42 @@ async fn cookie_roles() {
     let accounts = serde_json::json!({"viewer":{"hash":hash},"manager":{"hash":hash,"admin":true}});
     let auth = Arc::new(Login::new(&accounts.to_string(), &"x".repeat(32), true).unwrap());
     let app = protect(super::router(), auth.clone()).with_state(db);
+    let expired = encode(
+        &Header::new(auth.algorithm),
+        &Claims {
+            user_id: "manager".into(),
+            user_role: vec!["ROLE_ADMIN".into()],
+            iat: 1,
+            exp: 2,
+        },
+        &EncodingKey::from_secret(auth.secret.as_bytes()),
+    )
+    .unwrap();
+    assert!(auth.authorize(&format!("pinpointJwt={expired}")).is_none());
+    for path in [
+        "/api/applications",
+        "/api/admin/agentIdMap",
+        "/api/admin/agents",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+    let login = axum::http::Request::post("/login")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("username=manager&password=invalid"))
+        .unwrap();
+    let res = app.clone().oneshot(login).await.unwrap();
+    assert_eq!(res.headers()[header::LOCATION], "/login?error");
+    assert!(res.headers().get(header::SET_COOKIE).is_none());
     for (name, admin) in [("viewer", false), ("manager", true)] {
         let login = axum::http::Request::post("/login")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -220,5 +256,40 @@ async fn cookie_roles() {
                 StatusCode::FORBIDDEN
             }
         );
+        for path in [
+            "/api/admin/agents?applicationName=Disposable&agentId=a&serviceTypeName=JAVA",
+            "/api/admin/applications?applicationName=Disposable&serviceTypeName=JAVA",
+        ] {
+            for cross_site in [true, false] {
+                let mut request = axum::http::Request::delete(path)
+                    .header(header::COOKIE, cookie)
+                    .header(header::HOST, "localhost");
+                if cross_site {
+                    request = request.header(header::ORIGIN, "https://other.invalid");
+                }
+                let res = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    res.status(),
+                    if admin && !cross_site {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                );
+            }
+        }
+        let logout = axum::http::Request::post("/logout")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(logout).await.unwrap();
+        assert!(res.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
     }
 }

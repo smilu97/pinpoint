@@ -95,6 +95,70 @@ async fn records(
         Method::DELETE => StatusCode::NO_CONTENT,
         _ => StatusCode::OK,
     };
+    let components: Vec<_> = path.split('/').collect();
+    if let ["channel", target, id, ch] = components.as_slice() {
+        let (target, id, ch) = (target.to_string(), id.to_string(), ch.to_string());
+        if id.parse::<u64>().is_err() || ch.parse::<u64>().is_err() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let result = db
+            .write(move |c| {
+                if target == "rule" {
+                    for key in ["applicationName", "applicationType"] {
+                        if param(&q, key).is_none() {
+                            return Ok(Err((
+                                StatusCode::BAD_REQUEST,
+                                "Bad Request",
+                                format!("Required parameter '{key}' is not present."),
+                            )));
+                        }
+                    }
+                }
+                let parent = find(c, &scope, &target, &id)?.filter(|v| {
+                    target != "rule"
+                        || ["applicationName", "applicationType"]
+                            .iter()
+                            .all(|k| v[*k].as_str() == param(&q, k))
+                });
+                let Some(parent) = parent else {
+                    let label = if target == "rule" { "Rule" } else { "Template" };
+                    return Ok(Err((
+                        StatusCode::NOT_FOUND,
+                        "Not Found",
+                        format!("{label} not found: {id}"),
+                    )));
+                };
+                if target == "rule" && !parent["templateId"].is_null() {
+                    return Ok(Err((
+                        StatusCode::BAD_REQUEST,
+                        "Validation failed",
+                        format!("Template-linked rule channels cannot be customized: ruleId={id}"),
+                    )));
+                }
+                if find(c, &scope, "channel", &ch)?.is_none() {
+                    return Ok(Err((
+                        StatusCode::NOT_FOUND,
+                        "Not Found",
+                        format!("Channel not found: {ch}"),
+                    )));
+                }
+                let key = format!("{target}/{id}/{ch}");
+                if method == Method::DELETE {
+                    erase(c, &scope, "link", &key)?;
+                } else {
+                    put(c, &scope, "link", &key, &json!(true))?;
+                }
+                Ok(Ok(()))
+            })
+            .await
+            .map_err(unavailable)?;
+        return Ok(match result {
+            Ok(()) => status.into_response(),
+            Err((status, title, detail)) => {
+                (status, axum::Extension(Problem(title, detail))).into_response()
+            }
+        });
+    }
     let result = db
         .write(move |c| {
             let mut result = change(c, &scope, &path, &q, method, data)?;
@@ -303,24 +367,6 @@ fn change(
 ) -> anyhow::Result<Option<Value>> {
     let parts: Vec<_> = path.split('/').collect();
     let kind = parts[0];
-    if let ["channel", target, id, ch] = parts.as_slice() {
-        let Some(parent) = find(c, svc, target, id)? else {
-            return Ok(None);
-        };
-        if *target == "rule" && !parent["templateId"].is_null() {
-            return Ok(None);
-        }
-        if find(c, svc, "channel", ch)?.is_none() {
-            return Ok(None);
-        }
-        let key = format!("{target}/{id}/{ch}");
-        if method == Method::DELETE {
-            erase(c, svc, "link", &key)?;
-        } else {
-            put(c, svc, "link", &key, &json!(true))?;
-        }
-        return Ok(Some(Value::Null));
-    }
     if let ["template", id, "applications"] = parts.as_slice() {
         let (Some(app), Some(ty), Some(template)) = (
             param(q, "applicationName"),

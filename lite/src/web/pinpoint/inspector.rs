@@ -121,6 +121,12 @@ async fn agents(
 ) -> Api {
     let service = service_header(&headers)?;
     let path = uri.path();
+    if path == "/api/agents"
+        && (param(&q, "applicationName").is_none()
+            || (param(&q, "serviceTypeName").is_none() && param(&q, "serviceTypeCode").is_none()))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if (path.starts_with("/api/getAgent") || path.ends_with("DetailedAgentInfo"))
         && param(&q, "agentId").is_none()
     {
@@ -163,6 +169,10 @@ async fn agents(
     } else {
         q.clone()
     };
+    let mut lookup = lookup;
+    if path.ends_with("/statistics") {
+        lookup.retain(|key, _| matches!(key.as_str(), "from" | "to"));
+    }
     let mut list = db
         .read(move |c| registry(c, &lookup, service.as_deref()))
         .await
@@ -226,6 +236,13 @@ async fn agents(
     }
     if path.ends_with("/overview") || path.ends_with("/statistics") {
         let stats = path.ends_with("/statistics");
+        if stats {
+            list.sort_by(|a, b| {
+                a["applicationName"]
+                    .as_str()
+                    .cmp(&b["applicationName"].as_str())
+            });
+        }
         for row in &mut list {
             row.as_object_mut()
                 .unwrap()

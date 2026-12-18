@@ -100,26 +100,22 @@ async fn native_retry_chunk_restart_and_expiration() {
     assert_eq!(result["spans"][0]["id"], "-42");
     let tree = get(&db, "/api/transaction/trace?traceId=agent%5E20%5E7").await;
     let rows = &tree["callStack"];
-    assert_eq!(rows[2][0], 109);
-    assert_eq!(rows[2][6], rows[1][5]);
+    assert_eq!(rows[3][0], 109);
+    assert_eq!(rows[3][6], rows[2][5]);
     let flame = get(
         &db,
         "/api/transaction/traceViewerData?traceId=agent%5E20%5E7",
     )
     .await;
-    assert_eq!(
-        flame["traceEvents"][0]["args"]["Exception"],
-        "TestException"
-    );
-    assert_eq!(
-        flame["traceEvents"][0]["args"]["Exception Details"],
-        "test exception"
-    );
-    assert_eq!(flame["traceEvents"][2]["ph"], "s");
-    assert_eq!(flame["traceEvents"][3]["ph"], "f");
+    assert_eq!(rows[1][9], "TestException");
+    assert_eq!(rows[1][10], "test exception");
+    assert_eq!(flame["traceEvents"][1]["name"], "TestException");
+    assert_eq!(flame["traceEvents"][1]["args"]["parentId"], "1");
+    assert_eq!(flame["traceEvents"][3]["ph"], "s");
+    assert_eq!(flame["traceEvents"][4]["ph"], "f");
     assert_ne!(
-        flame["traceEvents"][3]["tid"],
-        flame["traceEvents"][1]["tid"]
+        flame["traceEvents"][4]["tid"],
+        flame["traceEvents"][2]["tid"]
     );
     db.expire(1).await.unwrap();
     assert_eq!(get(&db, "/api/traces").await, json!([]));
@@ -660,7 +656,9 @@ async fn metrics_statistics_filters_and_services() {
         1
     );
     let linked=get(&db,"/api/transaction/trace/link?traceId=agent%5E100%5E1&spanId=1&linkTraceId=agent%5E100%5E2&linkSpanId=2").await;
-    assert_eq!(linked["callStack"].as_array().unwrap().len(), 2);
+    assert_eq!(linked["callStack"].as_array().unwrap().len(), 4);
+    assert_eq!(linked["callStack"][1][9], "http.status.code");
+    assert_eq!(linked["callStack"][1][10], "502");
     assert_eq!(linked["spanId"], 2);
     let scatter = &filtered["applicationScatterData"]["Orders^GO"]["scatter"];
     let dot = &scatter["dotList"][0];
@@ -713,10 +711,7 @@ async fn metrics_statistics_filters_and_services() {
     let data = json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"Orders"}}]},"scopeMetrics":[{"scope":{"name":"test"},"metrics":[{"name":"latency","unit":"ms","gauge":{"dataPoints":[{"timeUnixNano":"200000000","asDouble":30.0},{"timeUnixNano":"220000000","asDouble":10.0}]}}]}]}]});
     assert_eq!(post(&db, "/v1/metrics", data).await, StatusCode::OK);
     let property = get(&db, "/api/otlp/metricDef/property?applicationName=Orders").await;
-    assert_eq!(
-        property["metricGroupList"][0]["metricList"][0]["metricName"],
-        "latency"
-    );
+    assert_eq!(property["metricGroupList"][0]["metricGroupName"], "latency");
     let result=send(&db,"POST","/api/otlp/metricData",json!({"from":100,"to":400,"applicationName":"Orders","metricGroupName":"test","metricName":"latency","aggregationFunction":"AVG"})).await;
     assert_eq!(result["metricValues"][0]["values"][0], 20.0);
     let query=get(&db,"/api/otlp/metricData?applicationName=Orders&from=100&to=400&metricGroupName=test&metricName=latency&fieldNameList=value&fieldNameList=other").await;
@@ -1039,4 +1034,50 @@ async fn collector_admin_and_live_sockets() {
         StatusCode::OK
     );
     assert!(gate.call(tonic::Request::new(())).is_err());
+}
+
+#[tokio::test]
+async fn otlp_distribution_charts_and_negative_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("dist.db")).unwrap();
+    let metrics = json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"Shop"}}]},"scopeMetrics":[{"metrics":[
+        {"name":"shop.hist","histogram":{"aggregationTemporality":2,"dataPoints":[{"timeUnixNano":"2200000000","count":"3","explicitBounds":[4.0],"bucketCounts":["1","2"]}]}},
+        {"name":"shop.exp","exponentialHistogram":{"aggregationTemporality":2,"dataPoints":[{"timeUnixNano":"2200000000","count":"3","scale":1,"positive":{"offset":2,"bucketCounts":["3"]}}]}},
+        {"name":"shop.summary","summary":{"dataPoints":[{"timeUnixNano":"2200000000","count":"3","quantileValues":[{"quantile":0.95,"value":12.0}]}]}}
+    ]}]}]});
+    assert_eq!(post(&db, "/v1/metrics", metrics).await, StatusCode::OK);
+    for (metric, field, n) in [
+        ("hist", "(4.0, +Inf]", 2.),
+        ("exp", "+0", 3.),
+        ("exp", "positiveBucketsOffset", 2.),
+        ("summary", "p95", 12.),
+    ] {
+        let value=send(&db,"POST","/api/otlp/metricData",json!({"applicationName":"Shop","metricGroupName":"shop","metricName":metric,"from":1100,"to":4500,"samplingInterval":2,"fieldNameList":[field],"primaryForFieldAndTagRelation":"tag"})).await;
+        assert_eq!(value["timestamp"], json!([0, 2000, 4000]));
+        assert_eq!(value["metricValues"][0]["legendName"], field);
+        assert_eq!(value["metricValues"][0]["values"], json!([-1., n, -1.]));
+    }
+    for (path, status, detail) in [
+        (
+            "/api/user?userId=gone",
+            500,
+            "This api need to collect condition for search.",
+        ),
+        (
+            "/api/transaction/traceCallTree",
+            404,
+            "No static resource api/transaction/traceCallTree.",
+        ),
+        ("/api/alarm/rule/91", 404, "Rule not found: 91"),
+    ] {
+        let response = web::router()
+            .with_state(db.clone())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["detail"], detail);
+    }
 }

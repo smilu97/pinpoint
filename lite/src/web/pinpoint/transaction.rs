@@ -26,7 +26,11 @@ pub fn routes() -> Router<Db> {
         .route("/api/transaction/traceServerMap/link", get(trace_map))
         .route("/api/transaction/traceViewerData/link", get(detail))
         .route("/api/transaction/trace/link", get(detail))
-        .route("/api/transaction/traceCallTree", get(detail))
+        // This unused React constant has no controller in v4.0.1.
+        .route(
+            "/api/transaction/traceCallTree",
+            get(|| async { StatusCode::NOT_FOUND }),
+        )
 }
 
 #[derive(Deserialize)]
@@ -125,7 +129,9 @@ fn drag_rows(c: &Connection, d: &Drag, from: i64, to: i64, limit: usize) -> anyh
         .last()
         .and_then(|v| v["collectorAcceptTime"].as_i64())
         .unwrap_or(from);
-    Ok(json!({"complete":list.len()<limit,"resultFrom":oldest,"metadata":list}))
+    Ok(
+        json!({"complete":list.len()<limit,"resultFrom":if list.len()<limit {from}else{oldest},"metadata":list}),
+    )
 }
 fn lookup(c: &Connection, id: &str, span: Option<&str>) -> anyhow::Result<Vec<Value>> {
     let mut stmt = c.prepare_cached(&format!(
@@ -243,19 +249,30 @@ struct Frame<'a> {
     title: String,
     start: i64,
     end: i64,
-    error: bool,
+    class: String,
     data: &'a Value,
 }
 impl Frame<'_> {
-    fn details(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        [("REMOTE_ADDRESS", "remote_addr"), ("ENDPOINT", "end_point")]
+    fn exception(&self) -> Option<&str> {
+        (!self.data["exception_info"].is_null())
+            .then(|| simple(self.data["exceptionClass"].as_str().unwrap_or("Exception")))
+    }
+    fn details(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.data["details"]
+            .as_array()
             .into_iter()
-            .filter_map(|(name, key)| {
-                self.data["accept_event"][key]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| (name, v))
-            })
+            .flatten()
+            .filter_map(|row| Some((row[0].as_str()?, row[1].as_str()?)))
+            .chain(
+                [("REMOTE_ADDRESS", "remote_addr"), ("ENDPOINT", "end_point")]
+                    .into_iter()
+                    .filter_map(|(name, key)| {
+                        self.data["accept_event"][key]
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                            .map(|v| (name, v))
+                    }),
+            )
     }
     fn api_type(&self) -> String {
         if self.lane.is_some() && self.data["depth"] == 1 {
@@ -285,13 +302,16 @@ fn record_ids(frames: &[Frame], children: &[Vec<usize>]) -> Vec<usize> {
     let mut next = 1;
     while let Some(i) = stack.pop() {
         ids[i] = next;
-        next += 1 + frames[i].details().count();
+        next += 1 + usize::from(frames[i].exception().is_some()) + frames[i].details().count();
         stack.extend(children[i + 1].iter().rev());
     }
     ids
 }
 fn millis(v: &Value) -> i64 {
     v.as_f64().unwrap_or(0.) as i64
+}
+fn simple(qualified: &str) -> &str {
+    qualified.rsplit('.').next().unwrap_or_default()
 }
 fn frames(spans: &[Value]) -> Vec<Frame<'_>> {
     let mut frames = vec![];
@@ -308,7 +328,7 @@ fn frames(spans: &[Value]) -> Vec<Frame<'_>> {
             title: s["name"].as_str().unwrap_or("").into(),
             start,
             end: start.saturating_add(millis(&s["duration"])),
-            error: s["error"] == 1,
+            class: String::new(),
             data: &s["data"],
         });
         // Decode time deltas per packet, then align chunks by the agent's sequence.
@@ -373,7 +393,7 @@ fn frames(spans: &[Value]) -> Vec<Frame<'_>> {
                 title,
                 start: t,
                 end: t.saturating_add(millis(&event["end_elapsed"]).max(0)),
-                error: !event["exception_info"].is_null(),
+                class: String::new(),
                 data: event,
             });
         }
@@ -396,8 +416,23 @@ fn frames(spans: &[Value]) -> Vec<Frame<'_>> {
         }
     }
     for f in &mut frames {
-        if f.data["api_id"].is_number()
-            && !f.data["method"].is_string()
+        if let Some(method) = f.data["method"].as_str() {
+            f.title = method.into();
+            if f.data["apiMeta"]["type"] == 0 {
+                if let Some((path, args)) = method.split_once('(') {
+                    if let Some((class, name)) = path.rsplit_once('.') {
+                        f.class = simple(class).into();
+                        let params = args
+                            .trim_end_matches(')')
+                            .split(',')
+                            .map(|v| simple(v.trim()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        f.title = format!("{name}({params})");
+                    }
+                }
+            }
+        } else if f.data["api_id"].is_number()
             && (f.title.starts_with("API ") || f.data["accept_event"]["rpc"] == f.title)
         {
             f.title = "API-METADATA-NOT-FOUND".into();
@@ -479,7 +514,7 @@ fn tree(spans: &[Value], q: &Trace) -> Value {
             ids[i],
             f.parent.map(|p| ids[p]),
             true,
-            !children[i + 1].is_empty() || f.details().next().is_some(),
+            !children[i + 1].is_empty(),
             f.title,
             args,
             execute,
@@ -487,15 +522,15 @@ fn tree(spans: &[Value], q: &Trace) -> Value {
             elapsed,
             0,
             own,
-            "",
-            0,
+            f.class,
+            millis(&f.data["apiMeta"]["type"]),
             f.api_type(),
             agent,
-            f.error,
+            false,
             true,
             agent,
-            0,
-            "",
+            millis(&f.data["apiMeta"]["line"]),
+            f.data["apiMeta"]["location"].as_str().unwrap_or(""),
             "",
             null,
             s["service"],
@@ -505,6 +540,47 @@ fn tree(spans: &[Value], q: &Trace) -> Value {
             ns(f.start.saturating_sub(start)),
             ns(f.end.saturating_sub(start))
         ]));
+        let mut detail_id = ids[i] + 1;
+        if let Some(name) = f.exception() {
+            rows.push(json!([
+                f.start,
+                f.end,
+                false,
+                s["application"],
+                depth + 1,
+                detail_id,
+                ids[i],
+                false,
+                false,
+                name,
+                f.data["exception_info"]["string_value"]
+                    .as_str()
+                    .unwrap_or(""),
+                "",
+                null,
+                null,
+                null,
+                null,
+                "",
+                0,
+                "",
+                agent,
+                !std::ptr::eq(f.data, &s["data"]),
+                true,
+                null,
+                0,
+                "",
+                kind(millis(&s["data"]["application_service_type"])),
+                null,
+                s["service"],
+                null,
+                null,
+                null,
+                null,
+                null
+            ]));
+            detail_id += 1;
+        }
         for (offset, (name, value)) in f.details().enumerate() {
             rows.push(json!([
                 0,
@@ -512,7 +588,7 @@ fn tree(spans: &[Value], q: &Trace) -> Value {
                 false,
                 null,
                 depth + 1,
-                ids[i] + 1 + offset,
+                detail_id + offset,
                 ids[i],
                 false,
                 false,
@@ -608,7 +684,7 @@ fn flame(spans: &[Value], q: &Trace) -> Value {
             f.title.clone()
         };
         previous = app;
-        let mut event = json!({"cat":"Trace","tid":tid,"pid":"","id":"","ph":"X","s":"p",
+        let event = json!({"cat":"Trace","tid":tid,"pid":"","id":"","ph":"X","s":"p",
             "name":name,"cname":if f.span["application"]==focus["application"]{""}else{"grey"},
             "ts":f.start.saturating_mul(1000),"dur":f.end.saturating_sub(f.start).saturating_mul(1000),
             "args":{"id":ids[i].to_string(),"parentId":f.parent.map_or(0,|p|ids[p]).to_string(),"API Type":f.api_type(),"Application Name":app}});
@@ -623,14 +699,6 @@ fn flame(spans: &[Value], q: &Trace) -> Value {
             }
             arrow += 1;
         }
-        if !f.data["exception_info"].is_null() {
-            event["cname"] = json!("terrible");
-            event["args"]["Exception"] =
-                json!(f.data["exceptionClass"].as_str().unwrap_or("Exception"));
-            event["args"]["Exception Details"] = json!(f.data["exception_info"]["string_value"]
-                .as_str()
-                .unwrap_or(""));
-        }
         stack.extend(
             children[i + 1]
                 .iter()
@@ -638,6 +706,14 @@ fn flame(spans: &[Value], q: &Trace) -> Value {
                 .map(|&j| (j, Some(events.len()))),
         );
         events.push(event);
+        if let Some(name) = f.exception() {
+            let mut exception = events.last().unwrap().clone();
+            exception["name"] = json!(name);
+            exception["args"]["id"] = json!((ids[i] + 1).to_string());
+            exception["args"]["parentId"] = json!(ids[i].to_string());
+            exception["args"]["API Type"] = json!("");
+            events.push(exception);
+        }
     }
     json!({"traceEvents":events})
 }

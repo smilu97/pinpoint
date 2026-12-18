@@ -24,7 +24,8 @@ For a local checkout workflow with six instrumented services and automatic HTTP 
 | PINPOINT_BIND | 127.0.0.1 | IP address for all six listeners |
 | PINPOINT_DB | data/pinpoint.db | Dedicated SQLite file relative to the working directory |
 | PINPOINT_DAYS | 7 | Event-time retention in days, 1 through 36500 |
-| PINPOINT_SERVICE_MAP | false | Set to true to default to Service Map in place of Server Map |
+| PINPOINT_SERVICE_MAP | true | Override the initial map mode. Browser preferences still apply. |
+| PINPOINT_DEMO | false | The demo launcher enables real-time maps, application stats, webhooks and metric-only app discovery, and starts in Server Map mode. The default profile returns the v4.0.1 UI flags. Lite has no usage telemetry sender. |
 | PINPOINT_PORT_OFFSET | 0 | Add the same nonnegative offset to all six ports, up to 55542 |
 | PINPOINT_URI_FROM_SPANS | false | Fill missing URI histograms from sampled spans. The demo enables this. |
 | PINPOINT_ADMIN_PASSWORD | unset | Enable web admin inventory and removal for the original admin password parameter |
@@ -88,11 +89,11 @@ The compatibility target is the unmodified v4.0.1 React client. The route test c
 | Screen | SQLite and collector behavior |
 | --- | --- |
 | Server Map and Service Map | Application discovery, caller and callee links, filtered traces, node and link histograms, Apdex, heatmap and scatter selection |
-| Transactions | Metadata, call tree, flame graph, trace maps and linked trace requests, SQL and MongoDB parameter display |
+| Transactions | Metadata, call tree, flame graph, trace maps and linked trace requests, SQL and MongoDB parameter display, method and line metadata, exception records, visible annotation keys and SQL ID/UID lookup |
 | Inspector | Agent registration, status timeline, runtime information, application and agent charts, live counts and thread dumps when supported by the agent |
 | URL Statistic | Native URI histograms. The demo derives missing URL statistics from sampled spans and can undercount unsampled requests |
 | Error Analysis | Grouping, charts and trace lookup from failed spans and associated native exception records |
-| OpenTelemetry Metric | Metric and label discovery, time series, saved dashboards by service and application |
+| OpenTelemetry Metric | Dotted metric names, field and tag groups, aligned AVG/SUM/MIN/MAX/LATEST charts, histogram and summary fields, saved dashboards by service and application |
 | Infrastructure | Host groups from service names, hosts from registered agents, CPU, heap, thread and descriptor charts from native stats |
 | Administration and Configuration | Users, groups, memberships, services, installation information, agent and application removal, webhooks, channels, templates, alarm rules, state and history |
 
@@ -111,7 +112,7 @@ After the UI build, set JAVA_HOME for Maven (JDK 21), JAVA_8_HOME, JAVA_11_HOME 
 - The live comparison covers selected inputs on isolated Java services including HBase and Pinot. The fast Java test suite runs separately. Map queries cover two days and links depend on recorded parent spans. Uninstrumented calls and unknown service type labels can be missing. Native scatter uses collector arrival time, with span start time for OTLP and older data. Incomplete traces, plugin-specific annotations and exception formatting may differ.
 - SQLite retains registration and stream events. A collector restart records interrupted streams at detection time. History before the schema upgrade cannot be reconstructed. Agent freshness uses a 90-second timeout when no terminal event exists. Host metrics depend on exported data. Distributed rollups and all metric combinations have not been compared.
 - Unsupported alarm conditions can produce CHECK_FAILED. SMTP renders escaped HTML text. The Java branded mail template and carrier-specific SMS integrations are outside these tests.
-- The settings and metadata tables persist beyond telemetry expiration. Protect the SQLite file and its WAL. Keep the listeners on loopback.
+- Trace details may include request parameters, headers, cookies and SQL bindings. Do not expose an unauthenticated UI. The settings and metadata tables persist beyond telemetry expiration. Protect the SQLite file and its WAL. Keep the listeners on loopback.
 
 ## Additional Lite queries and storage
 

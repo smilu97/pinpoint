@@ -30,6 +30,28 @@ fn main() {
         types,
     )
     .unwrap();
+    let keys = service_types.replace("ServiceType.java", "AnnotationKey.java");
+    println!("cargo:rerun-if-changed={keys}");
+    let mut labels = String::from("&[");
+    for line in std::fs::read_to_string(keys).unwrap().lines() {
+        if line.contains("VIEW_IN_RECORD_SET") {
+            if let Some((id, label)) = line
+                .split_once("AnnotationKeyFactory.of(")
+                .and_then(|(_, args)| args.split_once(','))
+            {
+                if let Ok(code) = id.parse::<i64>() {
+                    let name = label.split('"').nth(1).unwrap();
+                    labels.push_str(&format!("({code},{name:?}),"));
+                }
+            }
+        }
+    }
+    labels.push(']');
+    std::fs::write(
+        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("labels.rs"),
+        labels,
+    )
+    .unwrap();
     tonic_build::configure()
         .type_attribute(".", "#[derive(serde::Serialize)]")
         .compile_protos(
