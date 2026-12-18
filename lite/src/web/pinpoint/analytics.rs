@@ -185,7 +185,8 @@ fn report(
     let group_by = param(q, "groupBy").unwrap_or("errorClassName");
     if groups.is_empty() {
         let mut stmt = c.prepare("SELECT s.accepted_ms,s.name,s.duration_ns/1000000,s.error,s.trace_id,s.span_id,
-        json_extract(s.session,'$[2]'),CASE WHEN ?1 THEN s.payload END,l.payload
+        json_extract(s.session,'$[2]'),CASE WHEN ?1 THEN s.payload END,l.payload,
+        CASE WHEN ?1 THEN (SELECT json_extract(m.payload,'$.string_value') FROM metadata m WHERE m.session=s.session AND m.kind='string' AND m.id=cast(json_extract(s.payload,'$.exception_info.int_value') AS TEXT)) END
         FROM web_spans s LEFT JOIN logs l ON ?1 AND s.trace_id=l.trace_id AND s.span_id=l.span_id AND json_extract(l.payload,'$.exception') IS NOT NULL
         WHERE s.application=?2 AND s.accepted_ms BETWEEN ?3 AND ?4 AND (?1=0 OR s.error=1 OR l.payload IS NOT NULL)
         AND (?5 IS NULL OR s.service=?5) AND (?6 IS NULL OR json_extract(s.session,'$[2]')=?6)
@@ -218,11 +219,12 @@ fn report(
                     .find(|a| a["key"] == 46)
                     .and_then(|a| a.pointer("/value/field/IntValue"))
                     .and_then(Value::as_i64);
-                let class = http
-                    .map(|v| format!("HTTP {v}"))
+                let class = r
+                    .get::<_, Option<String>>(9)?
+                    .or_else(|| http.map(|v| format!("HTTP {v}")))
                     .unwrap_or_else(|| "Span error".into());
                 let message = payload
-                    .pointer("/exception_info/int_string_value/string_value")
+                    .pointer("/exception_info/string_value")
                     .and_then(Value::as_str)
                     .unwrap_or(&class);
                 detail = json!({"timestamp":t,"transactionId":r.get::<_,String>(4)?,"spanId":r.get::<_,String>(5)?,"agentId":r.get::<_,Option<String>>(6)?,

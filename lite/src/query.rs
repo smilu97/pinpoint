@@ -88,6 +88,7 @@ pub fn trace(c: &Connection, id: String) -> anyhow::Result<Value> {
         "SELECT json_extract(payload,'$.api_info') FROM metadata
          WHERE session=? AND kind='api' AND id=?",
     )?;
+    let mut strings = c.prepare("SELECT json_extract(payload,'$.string_value') FROM metadata WHERE session=? AND kind='string' AND id=?")?;
     for span in &mut spans {
         let Some(session) = span["session"].take().as_str().map(str::to_owned) else {
             continue;
@@ -101,8 +102,18 @@ pub fn trace(c: &Connection, id: String) -> anyhow::Result<Value> {
                 continue;
             };
             for group in groups {
+                let mut resolve = |data: &mut Value| -> rusqlite::Result<()> {
+                    if let Some(id) = data["exception_info"]["int_value"].as_i64() {
+                        data["exceptionClass"] = json!(strings
+                            .query_row(params![session, id.to_string()], |r| r.get::<_, String>(0))
+                            .optional()?);
+                    }
+                    Ok(())
+                };
+                resolve(group)?;
                 if let Some(events) = group["span_event"].as_array_mut() {
                     for event in events {
+                        resolve(event)?;
                         let name = api
                             .query_row(params![session, event["api_id"].to_string()], |row| {
                                 row.get::<_, String>(0)

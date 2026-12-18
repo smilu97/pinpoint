@@ -7,6 +7,8 @@ edition = "2021"
 anyhow = "1"
 axum = { version = "0.7", features = ["ws", "multipart"] }
 chrono = { version = "0.4.46", default-features = false, features = ["std"] }
+curl = "0.4.47"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "native-tls"] }
 hex = "0.4"
 opentelemetry-proto = { version = "0.28", default-features = false, features = ["gen-tonic", "trace", "metrics", "logs", "with-serde"] }
 prost = "0.13"

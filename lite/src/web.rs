@@ -152,4 +152,4 @@ pub fn router() -> Router<Db> {
         )
         .layer(axum::middleware::from_fn(api_errors))
 }
-pub use pinpoint::monitor;
+pub use pinpoint::start_monitor;

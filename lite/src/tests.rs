@@ -7,7 +7,7 @@ use native::v1::{p_span_message::Field, span_server::Span, *};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-async fn get(db: &Db, path: &str) -> Value {
+pub(crate) async fn get(db: &Db, path: &str) -> Value {
     let response = web::router()
         .with_state(db.clone())
         .oneshot(Request::get(path).body(Body::empty()).unwrap())
@@ -44,6 +44,16 @@ async fn native_retry_chunk_restart_and_expiration() {
         transaction_id: txn.clone(),
         span_id: -42,
         key_time: 101,
+        local_async_id: Some(PLocalAsyncId {
+            async_id: 7,
+            sequence: 1,
+        }),
+        span_event: vec![PSpanEvent {
+            start_elapsed: 8,
+            end_elapsed: 4,
+            depth: 1,
+            ..Default::default()
+        }],
         ..Default::default()
     });
     let span = Field::Span(PSpan {
@@ -51,7 +61,18 @@ async fn native_retry_chunk_restart_and_expiration() {
         parent_span_id: -1,
         start_time: 100,
         transaction_id: txn,
-        elapsed: 3,
+        elapsed: 30,
+        exception_info: Some(PIntStringValue {
+            int_value: 42,
+            string_value: Some("test exception".into()),
+        }),
+        span_event: vec![PSpanEvent {
+            start_elapsed: 1,
+            end_elapsed: 2,
+            async_event: 7,
+            depth: 1,
+            ..Default::default()
+        }],
         ..Default::default()
     });
     for field in [chunk.clone(), chunk, span.clone(), span] {
@@ -62,12 +83,44 @@ async fn native_retry_chunk_restart_and_expiration() {
             .insert("agentid", "agent".parse().unwrap());
         db.send_span_batch(req).await.unwrap();
     }
+    let mut meta = tonic::Request::new(PStringMetaData {
+        string_id: 42,
+        string_value: "TestException".into(),
+    });
+    meta.metadata_mut()
+        .insert("agentid", "agent".parse().unwrap());
+    metadata_server::Metadata::request_string_meta_data(&db, meta)
+        .await
+        .unwrap();
     drop(db);
     let db = Db::open(path).unwrap();
     let result = get(&db, "/api/traces/agent%5E20%5E7").await;
     assert_eq!(result["spans"].as_array().unwrap().len(), 1);
     assert_eq!(result["spans"][0]["chunks"].as_array().unwrap().len(), 1);
     assert_eq!(result["spans"][0]["id"], "-42");
+    let tree = get(&db, "/api/transaction/trace?traceId=agent%5E20%5E7").await;
+    let rows = &tree["callStack"];
+    assert_eq!(rows[2][0], 109);
+    assert_eq!(rows[2][6], rows[1][5]);
+    let flame = get(
+        &db,
+        "/api/transaction/traceViewerData?traceId=agent%5E20%5E7",
+    )
+    .await;
+    assert_eq!(
+        flame["traceEvents"][0]["args"]["Exception"],
+        "TestException"
+    );
+    assert_eq!(
+        flame["traceEvents"][0]["args"]["Exception Details"],
+        "test exception"
+    );
+    assert_eq!(flame["traceEvents"][2]["ph"], "s");
+    assert_eq!(flame["traceEvents"][3]["ph"], "f");
+    assert_ne!(
+        flame["traceEvents"][3]["tid"],
+        flame["traceEvents"][1]["tid"]
+    );
     db.expire(1).await.unwrap();
     assert_eq!(get(&db, "/api/traces").await, json!([]));
     assert_eq!(
@@ -410,21 +463,21 @@ async fn settings_and_rule_lifecycle() {
         &db,
         "POST",
         "/api/user",
-        json!({"userId":"u","name":"tester"}),
+        json!({"userId":"demo","name":"tester"}),
     )
     .await;
     send(
         &db,
         "POST",
         "/api/userGroup",
-        json!({"id":"team","userId":"u"}),
+        json!({"id":"team","userId":"demo"}),
     )
     .await;
     send(
         &db,
         "PUT",
         "/api/user",
-        json!({"userId":"u","name":"updated"}),
+        json!({"userId":"demo","name":"updated"}),
     )
     .await;
     let dashboard = json!({"applicationName":"Orders","appMetricDefinitionList":[{"metricName":"latency","layout":{"x":0,"y":0,"w":4,"h":2}}]});
@@ -435,7 +488,7 @@ async fn settings_and_rule_lifecycle() {
         get(&db, "/api/userGroup/member?userGroupId=team").await[0]["name"],
         "updated"
     );
-    send(&db, "DELETE", "/api/user", json!({"userId":"u"})).await;
+    send(&db, "DELETE", "/api/user", json!({"userId":"demo"})).await;
     assert_eq!(
         get(&db, "/api/userGroup/member?userGroupId=team").await,
         json!([])
@@ -724,6 +777,46 @@ async fn idle_agent_registration_ping_and_commands() {
         .unwrap()
         .into_inner();
     assert!(pings.message().await.unwrap().is_some());
+    assert!(pings.message().await.unwrap().is_none());
+    let end = crate::db::now_ns() / 1000000 + 100;
+    let query = format!(
+        "agentId=agent&applicationName=App&from={}&to={end}",
+        end - 60000
+    );
+    let events = get(&db, &format!("/api/getAgentEvents?{query}")).await;
+    assert_eq!(events[0]["eventTypeCode"], 10100);
+    assert_eq!(events[1]["eventTypeCode"], 10200);
+    let history = get(&db, &format!("/api/getAgentStatusTimeline?{query}")).await;
+    assert_eq!(
+        history["agentStatusTimeline"]["timelineSegments"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["value"],
+        "SHUTDOWN"
+    );
+    let (keep_open, rx) = tokio::sync::mpsc::channel(1);
+    let mut reopened = client
+        .ping_session(agent(tokio_stream::wrappers::ReceiverStream::new(rx)))
+        .await
+        .unwrap()
+        .into_inner();
+    keep_open.send(PPing::default()).await.unwrap();
+    assert!(reopened.message().await.unwrap().is_some());
+    assert_eq!(db.disconnect_agents(true).await.unwrap(), 1);
+    drop(keep_open);
+    assert!(reopened.message().await.unwrap().is_none());
+    let end = crate::db::now_ns() / 1000000 + 100;
+    let events = get(
+        &db,
+        &format!(
+            "/api/getAgentEvents?agentId=agent&applicationName=App&from={}&to={end}",
+            end - 60000
+        ),
+    )
+    .await;
+    assert_eq!(events.as_array().unwrap().len(), 4);
+    assert_eq!(events[3]["eventTypeCode"], 10300);
     let mut cmd = ProfilerCommandServiceClient::connect(url).await.unwrap();
     let (_tx, rx) = tokio::sync::mpsc::channel::<PCmdMessage>(1);
     let mut stream = cmd
@@ -782,4 +875,28 @@ async fn idle_agent_registration_ping_and_commands() {
         .await
         .unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn collector_disconnect_only_closes_open_streams_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("disconnect.db")).unwrap();
+    db.write(|tx|{
+        tx.execute_batch("INSERT INTO agent_events VALUES ('open',1,10100,1), ('closed',1,10100,2), ('closed',2,10200,2)")?;
+        Ok(())
+    }).await.unwrap();
+    db.expire(1).await.unwrap();
+    assert_eq!(db.disconnect_agents(false).await.unwrap(), 1);
+    assert_eq!(db.disconnect_agents(true).await.unwrap(), 0);
+    let code = db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT code FROM agent_events ORDER BY time_ns DESC LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(code, 10301);
 }

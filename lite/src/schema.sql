@@ -53,5 +53,16 @@ CREATE TABLE IF NOT EXISTS settings(
 CREATE INDEX IF NOT EXISTS app_time ON spans(application,start_ns);
 CREATE INDEX IF NOT EXISTS session_time ON spans(session,start_ns);
 CREATE INDEX IF NOT EXISTS otlp_names ON metrics(json_extract(payload,'$.application'),name,time_ns) WHERE json_extract(payload,'$.kind') IS NOT NULL;
+CREATE TABLE IF NOT EXISTS agent_events(
+    session TEXT NOT NULL, time_ns INTEGER NOT NULL, code INTEGER NOT NULL, stream INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_history ON agent_events(session,time_ns);
+CREATE INDEX IF NOT EXISTS event_retention ON agent_events(time_ns);
+CREATE TABLE IF NOT EXISTS notification_outbox(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, service TEXT NOT NULL, rule INTEGER NOT NULL,
+    history INTEGER NOT NULL, method TEXT NOT NULL, destination TEXT NOT NULL,
+    content TEXT NOT NULL, due INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS delivery_due ON notification_outbox(due);
 PRAGMA user_version=1;
 COMMIT;

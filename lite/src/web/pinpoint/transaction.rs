@@ -217,6 +217,7 @@ async fn trace_map(State(db): State<Db>, Query(q): Query<Trace>) -> Api {
 const COLUMNS:&str="begin end excludeFromTimeline applicationName tab id parentId isMethod hasChild title arguments executeTime gap elapsedTime barWidth executionMilliseconds simpleClassName methodType apiType agent hasException isAuthorized agentName lineNumber location applicationServiceType errorKey serviceName gapNanos elapsedTimeNanos executionNanos beginOffsetNanos endOffsetNanos";
 struct Frame<'a> {
     span: &'a Value,
+    lane: Option<(i64, i64)>,
     parent: Option<usize>,
     title: String,
     start: i64,
@@ -230,6 +231,7 @@ fn millis(v: &Value) -> i64 {
 fn frames(spans: &[Value]) -> Vec<Frame<'_>> {
     let mut frames = vec![];
     let mut ids = BTreeMap::new();
+    let mut calls = BTreeMap::new();
     for s in spans {
         let root = frames.len();
         ids.insert(s["id"].as_str().unwrap(), root);
@@ -237,63 +239,116 @@ fn frames(spans: &[Value]) -> Vec<Frame<'_>> {
         frames.push(Frame {
             span: s,
             parent: None,
+            lane: None,
             title: s["name"].as_str().unwrap_or("").into(),
             start,
             end: start.saturating_add(millis(&s["duration"])),
             error: s["error"] == 1,
             data: &s["data"],
         });
+        // Decode time deltas per packet, then align chunks by the agent's sequence.
+        let mut events = Vec::new();
         for group in std::iter::once(&s["data"]).chain(s["chunks"].as_array().into_iter().flatten())
         {
             let mut t = group["key_time"]
                 .as_i64()
                 .filter(|t| *t > 0)
                 .unwrap_or(start);
-            let mut stack: Vec<(i64, usize)> = vec![];
-            let mut depth = 1;
+            let lane = group["local_async_id"]["async_id"]
+                .as_i64()
+                .map(|id| (id, millis(&group["local_async_id"]["sequence"])));
+            let mut depth = 0;
             for event in group["span_event"].as_array().into_iter().flatten() {
                 t = t.saturating_add(millis(&event["start_elapsed"]));
-                if let Some(d) = event["depth"].as_i64().filter(|d| *d > 0) {
+                if let Some(d) = event["depth"].as_i64().filter(|d| *d != 0) {
                     depth = d;
                 }
-                while stack.last().is_some_and(|(d, _)| *d >= depth) {
-                    stack.pop();
+                events.push((lane, millis(&event["sequence"]), t, depth, event));
+            }
+        }
+        events.sort_by_key(|&(lane, seq, t, _, _)| (lane, seq, t));
+        let mut stack: Vec<(i64, usize)> = vec![];
+        let mut previous = None;
+        let mut origins = BTreeMap::new();
+        let mut pending = vec![];
+        for (lane, _, t, depth, event) in events {
+            if lane != previous {
+                stack.clear();
+                previous = lane;
+            }
+            while stack.last().is_some_and(|(d, _)| *d >= depth) {
+                stack.pop();
+            }
+            let parent = stack.last().map_or(root, |x| x.1);
+            let index = frames.len();
+            if parent == root {
+                if let Some((id, _)) = lane {
+                    pending.push((index, id));
                 }
-                let parent = stack.last().map_or(root, |x| x.1);
-                stack.push((depth, frames.len()));
-                let title = event["method"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("API {}", event["api_id"]));
-                frames.push(Frame {
-                    span: s,
-                    parent: Some(parent),
-                    title,
-                    start: t,
-                    end: t.saturating_add(millis(&event["end_elapsed"]).max(0)),
-                    error: !event["exception_info"].is_null(),
-                    data: event,
-                });
+            }
+            if let Some(id) = event["async_event"].as_i64().filter(|id| *id > 0) {
+                origins.insert(id, index);
+            }
+            if let Some(next) = event
+                .pointer("/next_event/field/MessageEvent/next_span_id")
+                .and_then(Value::as_i64)
+                .filter(|id| *id != -1)
+            {
+                calls.insert((s["id"].as_str().unwrap(), next.to_string()), index);
+            }
+            stack.push((depth, index));
+            let title = event["method"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("API {}", event["api_id"]));
+            frames.push(Frame {
+                span: s,
+                parent: Some(parent),
+                lane,
+                title,
+                start: t,
+                end: t.saturating_add(millis(&event["end_elapsed"]).max(0)),
+                error: !event["exception_info"].is_null(),
+                data: event,
+            });
+        }
+        for (index, id) in pending {
+            if let Some(&parent) = origins.get(&id) {
+                if frames[parent].lane != frames[index].lane {
+                    frames[index].parent = Some(parent);
+                }
             }
         }
     }
     for f in &mut frames {
         if f.parent.is_none() {
-            f.parent = f.span["parent"]
-                .as_str()
-                .and_then(|id| ids.get(id).copied());
+            f.parent = f.span["parent"].as_str().and_then(|id| {
+                calls
+                    .get(&(id, f.span["id"].as_str()?.to_owned()))
+                    .or_else(|| ids.get(id))
+                    .copied()
+            });
         }
     }
     frames
+}
+fn children(frames: &[Frame]) -> Vec<Vec<usize>> {
+    let mut children = vec![vec![]; frames.len() + 1];
+    for (i, f) in frames.iter().enumerate() {
+        children[f.parent.map_or(0, |p| p + 1)].push(i);
+    }
+    for list in &mut children {
+        list.sort_by_key(|&i| frames[i].start);
+    }
+    children
 }
 fn tree(spans: &[Value], q: &Trace) -> Value {
     let frames = frames(spans);
     let start = frames.iter().map(|f| f.start).min().unwrap();
     let end = frames.iter().map(|f| f.end).max().unwrap();
-    let mut children = vec![vec![]; frames.len() + 1];
+    let children = children(&frames);
     let mut focus = 0;
     for (i, f) in frames.iter().enumerate() {
-        children[f.parent.map_or(0, |p| p + 1)].push(i);
         if !std::ptr::eq(f.data, &f.span["data"]) {
             continue;
         }
@@ -305,9 +360,6 @@ fn tree(spans: &[Value], q: &Trace) -> Value {
         {
             focus = i;
         }
-    }
-    for list in &mut children {
-        list.sort_by_key(|&i| frames[i].start);
     }
     let mut stack: Vec<_> = children[0].iter().rev().map(|&i| (i, 0usize)).collect();
     let mut rows = vec![];
@@ -325,6 +377,9 @@ fn tree(spans: &[Value], q: &Trace) -> Value {
         let mut covered = f.start;
         for &j in &children[i + 1] {
             let child = &frames[j];
+            if child.lane != f.lane || !std::ptr::eq(child.span, f.span) {
+                continue;
+            }
             own -= f
                 .end
                 .min(child.end)
@@ -389,21 +444,91 @@ fn tree(spans: &[Value], q: &Trace) -> Value {
         "focusCallStackId":focus+1,"callStackIndex":index,"callStack":rows,"loggingTransactionInfo":false,
         "logLinkEnable":false,"logButtonName":"","disableButtonMessage":"","logPageUrl":""})
 }
-fn flame(spans: &[Value]) -> Value {
-    let mut threads = BTreeMap::new();
-    let events: Vec<_> = frames(spans)
+fn flame(spans: &[Value], q: &Trace) -> Value {
+    let frames = frames(spans);
+    let children = children(&frames);
+    let focus = spans
         .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let next = threads.len();
-            let thread = *threads.entry(f.span["id"].as_str()).or_insert(next);
-            let app = f.span["application"].as_str().unwrap_or("");
-            json!({"cat":"Trace","tid":thread,"pid":"","id":"","ph":"X","s":"p",
-            "name":format!("[{app}] {}",f.title),"cname":if f.error{"terrible"}else{""},
-            "ts":f.start.saturating_mul(1000),"dur":f.end.saturating_sub(f.start).saturating_mul(1000),
-            "args":{"id":(i+1).to_string(),"parentId":f.parent.map_or_else(||"null".to_owned(),|p|(p+1).to_string()),"API Type":"","Application Name":app}})
-        })
+        .find(|s| q.span_id.as_ref().is_some_and(|id| s["id"] == *id))
+        .unwrap_or(&spans[0]);
+    let blank = frames
+        .iter()
+        .map(|f| f.end)
+        .max()
+        .unwrap()
+        .saturating_sub(frames.iter().map(|f| f.start).min().unwrap())
+        / 100;
+    let mut ranges: Vec<(i64, i64)> = vec![];
+    let mut stack: Vec<_> = children[0]
+        .iter()
+        .rev()
+        .map(|&i| (i, None::<usize>))
         .collect();
+    let mut events: Vec<Value> = vec![];
+    let mut previous = "";
+    let mut arrow = 0;
+    let mut tid = 0;
+    while let Some((i, parent)) = stack.pop() {
+        let f = &frames[i];
+        if f.end <= f.start {
+            stack.extend(children[i + 1].iter().rev().map(|&j| (j, parent)));
+            continue;
+        }
+        let app = f.span["application"].as_str().unwrap_or("");
+        let split = f
+            .parent
+            .is_some_and(|p| frames[p].lane != f.lane || frames[p].span["application"] != app);
+        if split && parent.is_some() {
+            tid = (tid..ranges.len())
+                .find(|&t| {
+                    f.end.saturating_add(blank) < ranges[t].0
+                        || ranges[t].1.saturating_add(blank) < f.start
+                })
+                .unwrap_or(ranges.len());
+        } else if let Some(p) = parent {
+            tid = events[p]["tid"].as_u64().unwrap() as usize;
+        }
+        if tid == ranges.len() {
+            ranges.push((f.start, f.end));
+        }
+        ranges[tid] = (ranges[tid].0.min(f.start), ranges[tid].1.max(f.end));
+        let name = if previous != app {
+            format!("[{app}] {}", f.title)
+        } else {
+            f.title.clone()
+        };
+        previous = app;
+        let mut event = json!({"cat":"Trace","tid":tid,"pid":"","id":"","ph":"X","s":"p",
+            "name":name,"cname":if f.span["application"]==focus["application"]{""}else{"grey"},
+            "ts":f.start.saturating_mul(1000),"dur":f.end.saturating_sub(f.start).saturating_mul(1000),
+            "args":{"id":(i+1).to_string(),"parentId":f.parent.map_or(-1,|p|p as i64+1).to_string(),"API Type":if split && f.lane.is_some(){"ASYNC"}else{""},"Application Name":app}});
+        if let Some(p) = parent.filter(|_| split) {
+            for (mut flow, phase) in [(events[p].clone(), "s"), (event.clone(), "f")] {
+                flow["name"] = json!("Async Trace");
+                flow["cname"] = json!("");
+                flow["id"] = json!(arrow.to_string());
+                flow["ts"] = event["ts"].clone();
+                flow["ph"] = json!(phase);
+                events.push(flow);
+            }
+            arrow += 1;
+        }
+        if !f.data["exception_info"].is_null() {
+            event["cname"] = json!("terrible");
+            event["args"]["Exception"] =
+                json!(f.data["exceptionClass"].as_str().unwrap_or("Exception"));
+            event["args"]["Exception Details"] = json!(f.data["exception_info"]["string_value"]
+                .as_str()
+                .unwrap_or(""));
+        }
+        stack.extend(
+            children[i + 1]
+                .iter()
+                .rev()
+                .map(|&j| (j, Some(events.len()))),
+        );
+        events.push(event);
+    }
     json!({"traceEvents":events})
 }
 async fn detail(
@@ -437,7 +562,7 @@ async fn detail(
             }
             Ok(data["spans"].as_array().filter(|s| !s.is_empty()).map(|s| {
                 if uri.path().contains("/traceViewerData") {
-                    flame(s)
+                    flame(s, &q)
                 } else {
                     tree(s, &q)
                 }

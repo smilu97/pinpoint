@@ -29,6 +29,20 @@ async fn serve(addr: SocketAddr, app: Router) -> Result<()> {
     Ok(())
 }
 
+async fn shutdown() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result=tokio::signal::ctrl_c()=>result,
+            _=term.recv()=>Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let host: IpAddr = env::var("PINPOINT_BIND")
@@ -46,8 +60,11 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "data/pinpoint.db".into())
             .into(),
     )?;
+    let addr = |port| SocketAddr::new(host, port);
+    let agent_listener = tokio::net::TcpListener::bind(addr(9991)).await?;
+    db.disconnect_agents(false).await?;
     let cleanup = db.clone();
-    tokio::spawn(web::monitor(db.clone()));
+    web::start_monitor(db.clone())?;
     tokio::spawn(async move {
         loop {
             if let Err(e) = cleanup.expire(days).await {
@@ -56,7 +73,6 @@ async fn main() -> Result<()> {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
-    let addr = |port| SocketAddr::new(host, port);
     let api = web::router().with_state(db.clone());
     let ingest = otlp::http()
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
@@ -77,7 +93,9 @@ async fn main() -> Result<()> {
                     )
                     .accept_compressed(Gzip)
                 )
-                .serve(addr(9991)),
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                    agent_listener
+                )),
             Server::builder()
                 .add_service(StatServer::new(db.clone()).accept_compressed(Gzip))
                 .serve(addr(9992)),
@@ -92,7 +110,11 @@ async fn main() -> Result<()> {
         )?;
         Ok::<_, anyhow::Error>(())
     };
-    tokio::try_join!(serve(addr(8080), api), serve(addr(4318), ingest), grpc)?;
+    tokio::select! {
+        result=async {tokio::try_join!(serve(addr(8080), api), serve(addr(4318), ingest), grpc)}=>{result?;},
+        result=shutdown()=>result?,
+    }
+    db.disconnect_agents(true).await?;
     Ok(())
 }
 

@@ -128,11 +128,21 @@ impl Db {
         .await?
     }
 
+    pub async fn disconnect_agents(&self, graceful: bool) -> Result<usize> {
+        self.write(move|tx|Ok(tx.execute(
+            "INSERT INTO agent_events(session,time_ns,code,stream)
+             SELECT session,max(time_ns,?1),?2,stream FROM agent_events a
+             WHERE code=10100 AND stream<>0 AND rowid=(
+                SELECT rowid FROM agent_events WHERE session=a.session ORDER BY time_ns DESC,rowid DESC LIMIT 1
+             )",rusqlite::params![now_ns(),if graceful{10300}else{10301}])?)).await
+    }
+
     pub async fn expire(&self, days: u32) -> Result<()> {
         let cutoff = now_ns().saturating_sub(i64::from(days) * 86_400_000_000_000);
         for (table, column) in [
             ("spans", "start_ns"),
             ("chunks", "start_ns"),
+            ("agent_events", "time_ns"),
             ("metrics", "time_ns"),
             ("logs", "time_ns"),
         ] {
@@ -142,9 +152,15 @@ impl Db {
             } else {
                 "rowid"
             };
+            // Keep the connection that is still open across the retention boundary.
+            let closed = if table == "agent_events" {
+                "AND (code<>10100 OR stream=0 OR rowid<>(SELECT rowid FROM agent_events e WHERE e.session=agent_events.session ORDER BY time_ns DESC,rowid DESC LIMIT 1))"
+            } else {
+                ""
+            };
             let sql = format!(
                 "DELETE FROM {table} WHERE ({key}) IN (
-                    SELECT {key} FROM {table} WHERE {column} < ?1 LIMIT 500
+                    SELECT {key} FROM {table} WHERE {column} < ?1 {closed} LIMIT 500
                 )"
             );
             loop {

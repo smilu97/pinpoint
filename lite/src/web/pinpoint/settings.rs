@@ -1,6 +1,6 @@
 use super::*;
 use axum::{
-    extract::Multipart,
+    extract::{FromRequest, Multipart, Request},
     http::Method,
     routing::{delete, post},
 };
@@ -226,6 +226,40 @@ fn field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 256)
 }
+fn valid_user(v: &Value) -> bool {
+    let get = |key: &str| v[key].as_str().unwrap_or("");
+    let id = get("userId");
+    let label = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '가'..='힣' | '.' | '-' | '_'))
+    };
+    let name = get("name");
+    let dept = get("department");
+    let phone = get("phoneNumber");
+    let email = get("email");
+    (4..=24).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        && (1..=30).contains(&name.chars().count())
+        && label(name)
+        && (dept.is_empty() || (3..=40).contains(&dept.chars().count()) && label(dept))
+        && (phone.is_empty()
+            || (3..=24).contains(&phone.len()) && phone.bytes().all(|b| b.is_ascii_digit()))
+        && (email.is_empty()
+            || email.len() <= 60
+                && email.split_once('@').is_some_and(|(user, host)| {
+                    valid(user, 60)
+                        && host.rsplit_once('.').is_some_and(|(d, tld)| {
+                            !d.is_empty()
+                                && d.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                                && !tld.is_empty()
+                                && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                        })
+                }))
+}
+
 async fn items(
     State(db): State<Db>,
     OriginalUri(uri): OriginalUri,
@@ -250,6 +284,9 @@ async fn items(
                 let mut values = load(c, &svc, &kind)?;
                 match kind.as_str() {
                     "user" => {
+                        if let Some(id) = param(&q, "userId") {
+                            values.retain(|v| v["userId"] == id);
+                        }
                         if let Some(k) = param(&q, "searchKey") {
                             values.retain(|v| {
                                 ["userId", "name", "department"].iter().any(|f| {
@@ -333,6 +370,9 @@ async fn items(
         return Err(StatusCode::BAD_REQUEST);
     }
     if method != Method::DELETE {
+        if kind == "user" && !valid_user(&v) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         let required: &[&str] = match kind.as_str() {
             "webhook" => &["url", "alias", "applicationId"],
             "alarmRule" => &["applicationId", "checkerName"],
@@ -402,6 +442,7 @@ async fn items(
                     }
                 }
             }
+            if kind=="user"{return Ok(Ok(json!({"result":"SUCCESS"})));}
             Ok(Ok(json!({"result":"SUCCESS",(id):v[id]})))
         })
         .await
@@ -409,31 +450,47 @@ async fn items(
     Ok(Json(res))
 }
 
-async fn bind(mut form: Multipart) -> Api {
-    let mut args = Params::new();
-    while let Some(f) = form
-        .next_field()
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?
+async fn bind(req: Request) -> Api {
+    let args: Params = if req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.starts_with("application/x-www-form-urlencoded"))
     {
-        if let Some(name) = f.name() {
-            args.insert(
-                name.into(),
-                f.text().await.map_err(|_| StatusCode::BAD_REQUEST)?,
-            );
+        axum::Form::from_request(req, &())
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .0
+    } else {
+        let mut form = Multipart::from_request(req, &())
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let mut args = Params::new();
+        while let Some(f) = form
+            .next_field()
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+        {
+            if let Some(name) = f.name() {
+                args.insert(
+                    name.into(),
+                    f.text().await.map_err(|_| StatusCode::BAD_REQUEST)?,
+                );
+            }
         }
-    }
+        args
+    };
     let read = |k: &str| {
         args.get(k)
             .map(String::as_str)
             .ok_or(StatusCode::BAD_REQUEST)
     };
-    let ty = read("type")?;
-    if !matches!(ty, "sql" | "mongoJson") {
+    let ty = read("type")?.to_ascii_lowercase();
+    if !matches!(ty.as_str(), "sql" | "mongojson") {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(Json(
-        json!({"bindedQuery":substitute(read("metaData")?,read("bind")?,ty=="mongoJson")}),
+        json!({"bindedQuery":substitute(read("metaData")?,read("bind")?,ty=="mongojson")}),
     ))
 }
 fn substitute(query: &str, bind: &str, mongo: bool) -> String {

@@ -4,7 +4,7 @@ Run a collector, web API, Pinpoint React UI and hourly retention job in one Rust
 
 ## Build from the repository root
 
-Use Rust 1.84.1 or newer, a C compiler for bundled SQLite, protoc with its standard includes, Node 22.12+ and Yarn Classic. The UI build uses the existing v3 workspace lockfile. Run it before compiling or testing Rust and again after changes to the UI or Inspector YAML definitions.
+Use Rust 1.84.1 or newer, a C compiler for bundled SQLite, libcurl and platform TLS development libraries (on Debian install pkg-config, libcurl4-openssl-dev and libssl-dev), protoc with its standard includes, Node 22.12+ and Yarn Classic. The UI build uses the existing v3 workspace lockfile. Run it before compiling or testing Rust and again after changes to the UI or Inspector YAML definitions.
 
 ```sh
 git submodule update --init grpc/grpc-idl
@@ -15,7 +15,7 @@ cargo build --locked --release --manifest-path lite/Cargo.toml
 ./lite/target/release/pinpoint-lite
 ```
 
-Only the resulting executable and a writable local data directory are needed at runtime. Open http://127.0.0.1:8080. Select an application and a time range. Drag over points in the scatter chart to open the transaction list.
+At runtime provide the executable, its system libraries, a CA certificate store for TLS and a writable local data directory. Run only one Lite process per database. Open http://127.0.0.1:8080. Select an application and a time range. Drag over points in the scatter chart to open the transaction list.
 
 For a local checkout workflow with six instrumented services and automatic HTTP traffic, follow the [demo guide](demo/README.md). The demo starts its own Lite process.
 
@@ -28,6 +28,22 @@ For a local checkout workflow with six instrumented services and automatic HTTP 
 | PINPOINT_ADMIN_PASSWORD | unset | Enables the two admin deletion endpoints when set to a non-empty password |
 
 Use trusted local clients. All listeners are plaintext and unauthenticated. Anyone with access can read or submit telemetry, request thread dumps and change user, dashboard and alarm settings. Only admin deletions check the password. The stock client sends this password in a query string, so avoid URL logging. Keep channel credentials out of settings, which are stored as plaintext. Payloads can include SQL, exception messages, process arguments and request attributes. Filter sensitive fields before export and restrict access to the data directory. SQLite reuses space freed by retention. Agent and method metadata and service names persist independently of telemetry expiration.
+
+## Notifications
+
+The monitor checks due rules every ten seconds. Rules and notification history work locally without a provider. Outbound delivery is disabled by default. A blocked delivery is recorded as failed. To enable delivery set `PINPOINT_NOTIFICATION_TARGETS` to a JSON object containing only the transports you use. For example
+
+```json
+{
+  "webhooks": ["https://notify.example.org/pinpoint"],
+  "sms": "https://relay.example.org/sms",
+  "smtp": {"host":"mail.example.org","port":587,"from":"alerts@example.org","username":"alerts"}
+}
+```
+
+Webhooks require an exact URL match and support DEFAULT and SLACK payloads. The SMS gateway accepts JSON POST with recipients, title, body and the combined SMS content. An email gateway URL under `email` can replace `smtp` with recipients, title and body. HTTP transports require HTTPS except on literal loopback addresses. Redirects and proxies are disabled. SMTP uses TLS on port 465 and STARTTLS on other ports except unauthenticated 127.0.0.1. Set `PINPOINT_SMTP_PASSWORD` when using a username. Use a trusted gateway that restricts recipients. Anyone with UI access can edit group membership.
+
+SQLite queues deliveries with the history update. Temporary failures retry after 1, 5, 15 and 60 minutes. A restart resumes pending deliveries. A crash after the provider accepts a message but before the database commits may duplicate a delivery. Group addresses are resolved at dispatch time.
 
 ## Ingest
 
@@ -69,11 +85,19 @@ The compatibility target is the unmodified v4.0.1 React client. The route test c
 
 In Configuration → Experimental, Service Map switches the original UI between the two map modes. Browser preferences can override the server default. Without a pServiceName header, applications sharing a name and type are grouped across services. Removing an application hides its index entry until new traffic arrives. It preserves historical telemetry.
 
+### Comparing against Pinpoint v4.0.1
+
+After the UI build, set JAVA_HOME for Maven (JDK 21), JAVA_8_HOME, JAVA_11_HOME and JAVA_17_HOME. From the repository root run `lite/parity/run.sh`. It runs selected upstream tests, then uses the Maven test classpaths to run the Java reference and the otherwise ignored Rust comparison. Reuse the compiled classes with `python3 lite/parity/check.py` when only Lite changes.
+
+- Compare HTTP status and successful JSON for SQL binding, Mongo binding and user creation, plus the rejection status for an invalid user. The reference runs Spring MVC on loopback with a mock user service.
+- Compare histogram boundaries, Apdex, URI statistics, Inspector time slots, TPS, agent events and status segments. Feed the Java protobuf span and chunk to Rust in reverse order and compare the start time, parent link and viewer events against Java with matching record inputs.
+- Compare default SMS text and default and custom webhook content after normalizing the firing time. Rust delivery tests use local SMTP and HTTP listeners.
+
 ### Differences to consider
 
-- Map queries cover up to two days. Links use recorded parent spans and omit uninstrumented external calls. Native scatter uses collector arrival time, with span start time for OTLP and older data. Asynchronous event timing and linked call trees are approximate. Only known service type codes have labels.
-- Agent state uses the latest registration, ping, span or stat with a 90-second timeout. Event history is inferred from sessions. Chart sampling, aggregation and infrastructure coverage differ from running the Java analytics modules and a separate host collector.
-- The alarm monitor checks due rules every ten seconds. It records local transitions and history. Channel configuration is persistent. There is no outbound SMS, email or webhook delivery. Unsupported conditions can produce CHECK_FAILED.
+- The comparison covers selected inputs. It does not start a production Java cluster with HBase or Pinot. Map queries cover two days and links depend on recorded parent spans. Uninstrumented calls and unknown service type labels can be missing. Native scatter uses collector arrival time, with span start time for OTLP and older data. Incomplete traces, plugin-specific annotations and exception formatting may differ.
+- SQLite retains registration and stream events. A collector restart records interrupted streams at detection time. History before the schema upgrade cannot be reconstructed. Agent freshness uses a 90-second timeout when no terminal event exists. Host metrics depend on exported data. Distributed rollups and all metric combinations have not been compared.
+- Unsupported alarm conditions can produce CHECK_FAILED. SMTP renders escaped HTML text. The Java branded mail template and carrier-specific SMS integrations are outside these tests.
 - The settings and metadata tables persist beyond telemetry expiration. Protect the SQLite file and its WAL. Keep the listeners on loopback.
 
 ## Additional Lite queries and storage

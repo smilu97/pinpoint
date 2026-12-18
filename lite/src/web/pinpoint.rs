@@ -439,7 +439,15 @@ fn query_range(
     let services = path.ends_with("/serviceMap");
     let map = services || path.ends_with("/serverMap") || path.ends_with("/links");
     let target = q.node_key.as_deref().unwrap_or(&key);
-    let step = ((to - from + 17999999) / 18000000) * 60000;
+    // TimeWindowDownSampler uses fixed minute bands.
+    let step = 60000
+        * match to - from {
+            ..=3600000 => 1,
+            3600001..=21600000 => 5,
+            21600001..=43200000 => 10,
+            43200001..=86400000 => 20,
+            _ => 30,
+        };
     let base = from / step * step;
     let times: Vec<_> = (base..=to).step_by(step as usize).collect();
     let n = times.len();
@@ -721,4 +729,4 @@ fn add_agents(
     }
     Ok(())
 }
-pub use alarm::monitor;
+pub use alarm::start_monitor;

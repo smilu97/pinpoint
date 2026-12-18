@@ -31,7 +31,8 @@ pub(super) fn registry(
       AND metrics.service=json_extract(m.session,'$[0]') AND json_extract(metrics.payload,'$.application')=json_extract(m.session,'$[1]')
       AND json_extract(metrics.payload,'$.agent')=json_extract(m.session,'$[2]')),0),
       coalesce((SELECT max(start_ns)/1000000 FROM spans WHERE session=m.session),0)),json_extract(session,'$[0]')
-      FROM metadata m WHERE kind='agent' AND (?1 IS NULL OR json_extract(session,'$[1]')=?1)
+       ,(SELECT code FROM agent_events WHERE session=m.session ORDER BY time_ns DESC,rowid DESC LIMIT 1),
+      (SELECT max(time_ns)/1000000 FROM agent_events WHERE session=m.session) FROM metadata m WHERE kind='agent' AND (?1 IS NULL OR json_extract(session,'$[1]')=?1)
       AND (?2 IS NULL OR json_extract(session,'$[2]')=?2) AND (?3 IS NULL OR json_extract(session,'$[0]')=?3) ORDER BY 3 DESC")?;
     let mut rows = st.query(params![app, param(q, "agentId"), service])?;
     let mut result = vec![];
@@ -40,7 +41,10 @@ pub(super) fn registry(
         let id: String = r.get(1)?;
         let start = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
         let a: Value = serde_json::from_str(&r.get::<_, String>(3)?)?;
-        let last: i64 = r.get(4)?;
+        let mut last: i64 = r.get(4)?;
+        let event = r.get::<_, Option<i64>>(6)?;
+        let when = r.get::<_, Option<i64>>(7)?.unwrap_or(0);
+        last = last.max(when);
         if param(q, "from")
             .and_then(timestamp)
             .is_some_and(|from| last < from)
@@ -58,11 +62,15 @@ pub(super) fn registry(
         {
             continue;
         }
-        let running = now() - last < 90000 && a["end_timestamp"].as_i64().unwrap_or(0) == 0;
-        let state = if running {
-            json!({"desc":"Running","code":100})
-        } else {
-            json!({"desc":"Disconnected","code":300})
+        let state = match event {
+            Some(10200) => json!({"desc":"Shutdown","code":200}),
+            Some(10201) => json!({"desc":"Unexpected Shutdown","code":201}),
+            Some(10300 | 10301) => json!({"desc":"Disconnected","code":300}),
+            _ if a["end_timestamp"].as_i64().unwrap_or(0) > 0 => {
+                json!({"desc":"Shutdown","code":200})
+            }
+            _ if now() - last < 90000 => json!({"desc":"Running","code":100}),
+            _ => json!({"desc":"Disconnected","code":300}),
         };
         let meta = &a["server_meta_data"];
         let mut services = vec![];
@@ -98,6 +106,14 @@ async fn agents(
     } else {
         None
     };
+    if let Some((from, to)) = range {
+        let events = path.ends_with("Events");
+        return db
+            .read(move |c| history(c, &q, service.as_deref(), from, to, events))
+            .await
+            .map(Json)
+            .map_err(unavailable);
+    }
     let mut list = db
         .read(move |c| registry(c, &q, service.as_deref()))
         .await
@@ -109,41 +125,99 @@ async fn agents(
             .map(Json)
             .ok_or(StatusCode::NOT_FOUND);
     }
-    if let Some((from, to)) = range {
-        let mut events = vec![];
-        let mut segments = vec![];
-        let mut marks = vec![];
-        for a in list.iter().rev() {
-            let start = a["startTimestamp"].as_i64().unwrap();
-            let last = a["lastStateUpdateTimestamp"].as_i64().unwrap();
-            let running = a["state"]["code"] == 100;
-            let end = if running { to } else { last.min(to) };
-            segments.push(
-                json!({"startTimestamp":start.max(from),"endTimestamp":end,"value":"RUNNING"}),
-            );
-            if end < to {
-                segments
-                    .push(json!({"startTimestamp":end,"endTimestamp":to,"value":"DISCONNECTED"}));
-            }
-            if (from..=to).contains(&start) {
-                events.push(
-                    json!({"agentId":a["agentId"],"eventTimestamp":start,"startTimestamp":start,"eventTypeCode":100,"eventTypeDesc":"Agent started","hasEventMessage":false}),
-                );
-                marks.push(
-                    json!({"startTimestamp":start,"endTimestamp":start+1,"value":{"totalCount":1}}),
-                );
-            }
-        }
-        return Ok(Json(if path.ends_with("Events") {
-            json!(events)
-        } else {
-            json!({"agentEventTimeline":{"timelineSegments":marks},"agentStatusTimeline":{"includeWarning":false,"timelineSegments":segments}})
-        }));
-    }
     for row in &mut list {
         row.as_object_mut().unwrap().remove("serverMetaData");
     }
     Ok(Json(json!(list)))
+}
+
+fn history(
+    c: &Connection,
+    q: &Params,
+    service: Option<&str>,
+    from: i64,
+    to: i64,
+    events_only: bool,
+) -> anyhow::Result<Value> {
+    let mut stmt = c.prepare(
+        "SELECT time_ns/1000000,code,coalesce(cast(json_extract(session,'$[3]') as integer), min(time_ns) over (partition by session)/1000000)
+        FROM agent_events WHERE json_extract(session,'$[2]')=?1 AND time_ns/1000000<=?2
+        AND (?3 IS NULL OR json_extract(session,'$[0]')=?3)
+        AND (?4 IS NULL OR json_extract(session,'$[1]')=?4) ORDER BY time_ns,rowid",
+    )?;
+    let id = param(q, "agentId");
+    let mut rows = stmt.query(params![
+        id,
+        to,
+        service,
+        param(q, "applicationName").or(param(q, "application"))
+    ])?;
+    let mut events = vec![];
+    let mut segments = vec![];
+    let mut marks = BTreeMap::<i64, usize>::new();
+    let mut sessions = BTreeMap::new();
+    let mut cursor = from;
+    let mut state = "UNKNOWN";
+    while let Some(row) = rows.next()? {
+        let t: i64 = row.get(0)?;
+        let code: i64 = row.get(1)?;
+        let (desc, next) = match code {
+            10100 => ("Agent connected", "RUNNING"),
+            10199 => ("Agent ping", "RUNNING"),
+            10200 => ("Agent shutdown", "SHUTDOWN"),
+            10201 => ("Agent unexpected shutdown", "SHUTDOWN"),
+            10300 => ("Agent connection closed by server", "UNKNOWN"),
+            _ => ("Agent connection unexpectedly closed by server", "UNKNOWN"),
+        };
+        if t >= from {
+            let start = row.get::<_, Option<i64>>(2)?.unwrap_or(t);
+            events.push(
+                json!({"agentId":id,"eventTimestamp":t,"startTimestamp":start,
+                "eventTypeCode":code,"eventTypeDesc":desc,"hasEventMessage":false}),
+            );
+            *marks.entry(t).or_default() += 1;
+            sessions.insert(start, (if next == "RUNNING" { to } else { t }, next));
+        } else {
+            state = next;
+        }
+    }
+    if events_only {
+        return Ok(json!(events));
+    }
+    // Java partitions by start timestamp before merging overlapping sessions.
+    let mut merged: Vec<(i64, i64, &str)> = vec![];
+    let mut warning = false;
+    for (start, (end, next)) in sessions {
+        let start = start.clamp(from, end);
+        if let Some(last) = merged.last_mut().filter(|v| v.1 >= start) {
+            warning = true;
+            if end > last.1 {
+                last.1 = end;
+                last.2 = next;
+            }
+        } else {
+            merged.push((start, end, next));
+        }
+    }
+    for (start, end, next) in merged {
+        if cursor < start {
+            warning |= state == "RUNNING";
+            segments.push(json!({"startTimestamp":cursor,"endTimestamp":start,"value":state}));
+        }
+        segments.push(json!({"startTimestamp":start,"endTimestamp":end,"value":"RUNNING"}));
+        cursor = end;
+        state = next;
+    }
+    if cursor < to {
+        segments.push(json!({"startTimestamp":cursor,"endTimestamp":to,"value":state}));
+    }
+    let marks: Vec<_> = marks
+        .into_iter()
+        .map(|(t, n)| json!({"startTimestamp":t,"endTimestamp":t+1,"value":{"totalCount":n}}))
+        .collect();
+    Ok(
+        json!({"agentEventTimeline":{"timelineSegments":marks},"agentStatusTimeline":{"includeWarning":warning,"timelineSegments":segments}}),
+    )
 }
 
 fn sample(point: &Value, key: &str, id: &str) -> Option<f64> {
@@ -188,7 +262,11 @@ fn sample(point: &Value, key: &str, id: &str) -> Option<f64> {
                 .values()
                 .filter_map(Value::as_f64)
                 .sum();
-            return Some(n * 1000. / point["collect_interval"].as_f64()?.max(1.));
+            return Some(if key == "totalCount" {
+                n
+            } else {
+                n * 1000. / point["collect_interval"].as_f64()?.max(1.)
+            });
         }
         "sampledNewCount" => "/transaction/sampled_new_count",
         "sampledContinuationCount" => "/transaction/sampled_continuation_count",
@@ -204,8 +282,6 @@ fn sample(point: &Value, key: &str, id: &str) -> Option<f64> {
     }
     Some(if matches!(key, "jvm" | "system") {
         100. * value
-    } else if path.starts_with("/transaction/") {
-        value * 1000. / point["collect_interval"].as_f64()?.max(1.)
     } else {
         value
     })
@@ -240,22 +316,43 @@ async fn chart(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    db.read(move |c| stat_chart(c, &q, service.as_deref(), from, to, &id, def))
-        .await
-        .map(Json)
-        .map_err(unavailable)
+    db.read(move |c| {
+        stat_chart(
+            c,
+            &q,
+            service.as_deref(),
+            (from, to),
+            &id,
+            def,
+            scope == "application",
+        )
+    })
+    .await
+    .map(Json)
+    .map_err(unavailable)
 }
 
+// TimeWindowSlotCentricSampler chooses the slot count nearest to 200.
+fn window(duration: i64, min: i64) -> i64 {
+    let low = (duration / 200 / min).max(1) * min;
+    let high = low + min;
+    if (duration - 200 * low).abs() * high < (duration - 200 * high).abs() * low {
+        low
+    } else {
+        high
+    }
+}
 fn stat_chart(
     c: &Connection,
     q: &Params,
     service: Option<&str>,
-    from: i64,
-    to: i64,
+    (from, to): (i64, i64),
     id: &str,
     def: &Value,
+    application: bool,
 ) -> anyhow::Result<Value> {
-    let step = ((to - from + 599) / 600).max(5000);
+    let step = window(to - from, if application { 30000 } else { 10000 });
+    let base = from / step * step;
     let mut st = c.prepare("SELECT time_ns/1000000,json_extract(payload,'$.point'),json_extract(payload,'$.agent') FROM metrics WHERE name='agent.stat'
         AND time_ns BETWEEN ?1 AND ?2 AND (?3 IS NULL OR json_extract(payload,'$.application')=?3) AND (?4 IS NULL OR json_extract(payload,'$.agent')=?4)
         AND (?5 IS NULL OR service=?5) ORDER BY time_ns")?;
@@ -265,9 +362,9 @@ fn stat_chart(
     let fields = def["fields"].as_array().unwrap();
     let mut buckets = BTreeMap::new();
     let mut sources: BTreeMap<String, BTreeMap<i64, Value>> = BTreeMap::new();
-    let mut prev = BTreeMap::new();
+
     while let Some(r) = rows.next()? {
-        let t = from + (r.get::<_, i64>(0)? - from) / step * step;
+        let t = r.get::<_, i64>(0)? / step * step;
         let point: Value = serde_json::from_str(&r.get::<_, String>(1)?)?;
         let agent: String = r.get(2)?;
         let samples = buckets
@@ -285,25 +382,22 @@ fn stat_chart(
                 .insert(t, ds.clone());
         }
         for (i, f) in fields.iter().enumerate() {
-            if let Some(mut v) = sample(&point, f["fieldName"].as_str().unwrap_or(""), id) {
-                if f["postProcess"] == "delta" {
-                    let old = prev.insert((agent.clone(), i), v).unwrap_or(v);
-                    v = (v - old).max(0.);
-                }
+            if let Some(v) = sample(&point, f["fieldName"].as_str().unwrap_or(""), id) {
                 samples[i].push(v);
             }
         }
     }
     if id == "apdex" {
         buckets.clear();
-        let mut st = c.prepare("SELECT ?1+(accepted_ms-?1)/?2*?2,avg(case when error then 0 when duration_ns<=1000000000 then 1 when duration_ns<=3000000000 then 0.5 else 0 end)
+        let mut st = c.prepare("SELECT accepted_ms/?2*?2,
+          ((sum(error=0 and duration_ns/1000000<=1000)+sum(error=0 and duration_ns/1000000 between 1001 and 3000)/2)*1000/count(*))/1000.0
           FROM web_spans WHERE accepted_ms BETWEEN ?1 AND ?3 AND (?4 IS NULL OR application=?4) AND (?5 IS NULL OR json_extract(session,'$[2]')=?5) AND (?6 IS NULL OR service=?6) GROUP BY 1")?;
         let mut rows = st.query(params![from, step, to, app, agent, service])?;
         while let Some(row) = rows.next()? {
             buckets.insert(row.get(0)?, vec![vec![row.get(1)?]]);
         }
     }
-    let times: Vec<_> = buckets.keys().copied().collect();
+    let times: Vec<_> = (base..=to).step_by(step as usize).collect();
     if id == "dataSource" {
         let groups: Vec<_> = sources
             .iter()
@@ -317,24 +411,84 @@ fn stat_chart(
         return Ok(json!({"title":def["title"],"timestamp":times,"metricValueGroups":groups}));
     }
     let mut values = vec![];
+    let interval = fields
+        .iter()
+        .position(|f| f["fieldName"] == "collectInterval");
     for (i, f) in fields.iter().enumerate() {
-        let list: Vec<_> = buckets
-            .values()
-            .map(|samples| {
-                let v = &samples[i];
-                if v.is_empty() {
-                    return None;
-                }
-                Some(match f["aggregationFunction"].as_str() {
-                    Some("MAX") => v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                    Some("SUM") => v.iter().sum(),
-                    _ => v.iter().sum::<f64>() / v.len() as f64,
+        if interval == Some(i) {
+            continue;
+        }
+        let key = f["fieldName"].as_str().unwrap_or("");
+        let agg = f["aggregationFunction"].as_str().unwrap_or("AVG");
+        let name = f["fieldAlias"].as_str().unwrap_or(key);
+        let series = match agg {
+            "AVG_MIN_MAX" => vec!["MIN", "AVG", "MAX"],
+            "AVG_MIN" => vec!["MIN", "AVG"],
+            "MIN_MAX" => vec!["MIN", "MAX"],
+            _ if application && id == "transaction" => vec!["AVG"],
+            _ => vec![name],
+        };
+        for field in series {
+            let mut previous = None;
+            let list: Vec<f64> = times
+                .iter()
+                .map(|t| {
+                    let Some(samples) = buckets.get(t) else {
+                        return -1.;
+                    };
+                    let xs = &samples[i];
+                    if xs.is_empty() {
+                        return -1.;
+                    }
+                    let mut v = match field {
+                        "MIN" => xs.iter().copied().fold(f64::INFINITY, f64::min),
+                        "MAX" => xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                        _ if agg == "MAX" => xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                        _ if agg == "SUM" => xs.iter().sum(),
+                        _ => xs.iter().sum::<f64>() / xs.len() as f64,
+                    };
+                    if let Some(pos) = interval.filter(|_| agg == "SUM") {
+                        let dt = samples[pos].iter().sum::<f64>();
+                        if dt <= 0. {
+                            return -1.;
+                        }
+                        v = (v * 10000. / dt).round() / 10.;
+                    }
+                    if f["postProcess"] == "delta" {
+                        let prior = previous.replace(v).unwrap_or(v);
+                        if v >= prior {
+                            v -= prior;
+                        }
+                    }
+                    v
                 })
+                .collect();
+            let chart = if id == "transaction" && !application {
+                json!("areaSpline")
+            } else {
+                f["chartType"].clone()
+            };
+            values.push(json!({"fieldName":field,"chartType":chart,"unit":f["unit"],"valueList":list,"tagList":[]}));
+        }
+    }
+    if id == "transaction" && !application {
+        let list: Vec<_> = (0..times.len())
+            .map(|i| {
+                let total = values
+                    .iter()
+                    .filter_map(|s| s["valueList"][i].as_f64())
+                    .sum::<f64>();
+                (total * 10.).round() / 10.
             })
             .collect();
-        if list.iter().any(Option::is_some) {
-            values.push(json!({"fieldName":f["fieldName"],"chartType":f["chartType"],"unit":f["unit"],"valueList":list}));
-        }
+        values.push(json!({"fieldName":"totalCount","chartType":"tooltip","unit":"count","valueList":list,"tagList":[]}));
+    }
+    if application {
+        values.sort_by_key(|v| match v["fieldName"].as_str() {
+            Some("MIN") => 0,
+            Some("AVG") => 1,
+            _ => 2,
+        });
     }
     Ok(json!({"title":def["title"],"timestamp":times,"metricValues":values}))
 }

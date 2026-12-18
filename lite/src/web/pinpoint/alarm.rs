@@ -1,3 +1,4 @@
+mod delivery;
 use super::settings::{erase, find, load, next, put};
 use super::*;
 use axum::{http::Method, routing::post};
@@ -367,6 +368,10 @@ fn change(
     Ok(Some(v))
 }
 pub(super) fn remove_rule(c: &Connection, svc: &str, key: &str) -> anyhow::Result<()> {
+    c.execute(
+        "DELETE FROM notification_outbox WHERE service=? AND rule=?",
+        params![svc, key],
+    )?;
     erase(c, svc, "rule", key)?;
     erase(c, svc, "state", key)?;
     c.execute(
@@ -381,6 +386,7 @@ fn evaluate(
     rule: &Value,
     cond: &Value,
     t: i64,
+    results: &mut Vec<Value>,
 ) -> anyhow::Result<Option<bool>> {
     if let Some(children) = cond["criteria"].as_array() {
         let and = cond["operator"] == "AND";
@@ -388,7 +394,7 @@ fn evaluate(
             return Ok(None);
         }
         for child in children {
-            let Some(fired) = evaluate(c, svc, rule, child, t)? else {
+            let Some(fired) = evaluate(c, svc, rule, child, t, results)? else {
                 return Ok(None);
             };
             if fired != and {
@@ -477,6 +483,7 @@ fn evaluate(
     else {
         return Ok(None);
     };
+    results.push(json!({"metric":metric,"window_sec":cond["windowSec"],"aggregation":cond["aggregation"],"op":cond["op"],"threshold":limit,"value":n}));
     Ok(Some(match cond["op"].as_str() {
         Some(">=") => n >= limit,
         Some("<") => n < limit,
@@ -491,34 +498,86 @@ fn evaluate(
 pub(super) fn check(c: &Connection, svc: &str, rule: &Value, t: i64) -> anyhow::Result<()> {
     let key = rule["id"].to_string();
     let old = find(c, svc, "state", &key)?.unwrap_or_default();
+    let mut results = vec![];
     let status = if rule["enabled"] == false {
         "NORMAL"
     } else {
-        match evaluate(c, svc, rule, &rule["conditions"], t)? {
+        match evaluate(c, svc, rule, &rule["conditions"], t, &mut results)? {
             Some(true) => "FIRING",
             Some(false) => "NORMAL",
             None => "CHECK_FAILED",
         }
     };
     let time = stamp(t);
-    let mut state = json!({"ruleId":rule["id"],"status":status,"lastCheckedAt":time,"lastFiredAt":old["lastFiredAt"]});
-    if old["status"] != status && !(old.is_null() && status == "NORMAL") {
-        let event = match status {
-            "FIRING" => "FIRED",
-            "NORMAL" => "RESOLVED",
-            _ => "CHECK_FAILED",
-        };
+    let mut state = json!({"ruleId":rule["id"],"status":status,"lastCheckedAt":time,
+        "lastFiredAt":old["lastFiredAt"],"lastNotifiedAt":old["lastNotifiedAt"],"lastNotificationEnqueuedAt":old["lastNotificationEnqueuedAt"]});
+    let previous = old["lastNotificationEnqueuedAt"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+    let due = previous.is_none_or(|last| {
+        t - last.timestamp_millis()
+            >= rule["actionIntervalSec"]
+                .as_i64()
+                .unwrap_or(1800)
+                .clamp(1, 31536000)
+                * 1000
+    });
+    if status == "FIRING" {
+        state["lastFiredAt"] = json!(time);
+    }
+    if status == "NORMAL" {
+        state["lastNotificationEnqueuedAt"] = Value::Null;
+    }
+    let record = if status == "FIRING" {
+        due || old["status"] == "NORMAL"
+    } else {
+        old["status"] != status && !(old.is_null() && status == "NORMAL")
+    };
+    if record {
         let id = next(c)?;
+        let name = rule["name"].as_str().unwrap_or("");
+        let (event, message, context) = match status {
+            "FIRING" => {
+                let n = delivery::enqueue(c, svc, rule, id, t, &results)?;
+                state["lastNotificationEnqueuedAt"] = json!(time);
+                let severity = rule["severity"].as_str().unwrap_or("WARNING");
+                let ctx = json!({"results":results,"service_name":rule["serviceName"],"application_name":rule["applicationName"],
+                    "data_source":rule["dataSource"],"notification":{"sent":0,"failed":0,"pending":n,"preparation_failed":0},
+                    "effective_rule":{"id":rule["id"],"name":name,"description":rule["description"],"severity":severity,
+                    "data_source":rule["dataSource"],"application_name":rule["applicationName"],"service_name":rule["serviceName"],
+                    "conditions":rule["conditions"],"filters":rule["filters"],"check_interval_sec":rule["checkIntervalSec"],
+                    "action_interval_sec":rule["actionIntervalSec"],"enabled":rule["enabled"]}});
+                (
+                    "FIRED",
+                    format!("[{severity}] {name}"),
+                    json!(ctx.to_string()),
+                )
+            }
+            "NORMAL" => (
+                "RESOLVED",
+                format!(
+                    "[RESOLVED] {name}{}",
+                    if old["status"] == "CHECK_FAILED" {
+                        " (check recovered)"
+                    } else {
+                        ""
+                    }
+                ),
+                Value::Null,
+            ),
+            _ => (
+                "CHECK_FAILED",
+                format!("[CHECK_FAILED] {name}"),
+                json!(json!({"results":results}).to_string()),
+            ),
+        };
         put(
             c,
             svc,
             &format!("history/{key}"),
             &id.to_string(),
-            &json!({"id":id,"ruleId":rule["id"],"eventType":event,"createdAt":time,"message":rule["name"]}),
+            &json!({"id":id,"ruleId":rule["id"],"eventType":event,"createdAt":time,"message":message,"context":context}),
         )?;
-        if status == "FIRING" {
-            state["lastFiredAt"] = json!(time);
-        }
     }
     put(c, svc, "state", &key, &state)
 }
@@ -533,7 +592,7 @@ pub(super) fn legacy(v: &Value) -> Option<Value> {
         _ => return None,
     };
     Some(
-        json!({"id":v["ruleId"].as_str()?.parse::<i64>().ok()?,"name":v["checkerName"],
+        json!({"legacy":v,"id":v["ruleId"].as_str()?.parse::<i64>().ok()?,"name":v["checkerName"],
         "applicationName":v["applicationId"],"dataSource":source,"enabled":true,
         "conditions":{"metric":metric,"op":">=","threshold":v["threshold"].as_f64()?,"windowSec":300}}),
     )
@@ -555,23 +614,40 @@ fn check_due(c: &Connection, t: i64) -> anyhow::Result<()> {
             .as_str()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map_or(0, |d| d.timestamp_millis());
-        if t - last
-            >= rule["checkIntervalSec"]
+        let interval = if prev["status"] == "CHECK_FAILED" {
+            60
+        } else {
+            rule["checkIntervalSec"]
                 .as_i64()
                 .unwrap_or(60)
                 .clamp(1, 86400)
-                * 1000
-        {
+        };
+        if t - last >= interval * 1000 {
             check(c, &svc, &rule, t)?;
         }
     }
     Ok(())
 }
-pub async fn monitor(db: Db) {
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        if let Err(e) = db.write(|c| check_due(c, now())).await {
-            eprintln!("alarm evaluation: {e}");
+pub fn start_monitor(db: Db) -> anyhow::Result<()> {
+    let targets = std::sync::Arc::new(delivery::Targets::from_env()?);
+    let worker = db.clone();
+    tokio::spawn(async move {
+        loop {
+            match delivery::dispatch(&worker, targets.clone()).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => eprintln!("notification outbox: {e}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
-    }
+    });
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if let Err(e) = db.write(|c| check_due(c, now())).await {
+                eprintln!("alarm evaluation: {e}");
+            }
+        }
+    });
+    Ok(())
 }

@@ -132,6 +132,34 @@ fn success() -> Response<PResult> {
     })
 }
 
+fn lifecycle(
+    c: &rusqlite::Connection,
+    session: &str,
+    code: i64,
+    stream: i64,
+) -> anyhow::Result<()> {
+    use rusqlite::OptionalExtension;
+    let prev=c.query_row("SELECT code,stream FROM agent_events WHERE session=? ORDER BY time_ns DESC,rowid DESC LIMIT 1",[session],
+        |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional()?;
+    if let Some((last, owner)) = prev {
+        // An obsolete ping stream must not close its replacement.
+        if stream != 0 && (owner > stream || code != 10100 && last != 10100)
+            || code == last && (stream == 0 || stream == owner)
+        {
+            return Ok(());
+        }
+        if last == 10100 && code == 10100 {
+            c.execute("UPDATE agent_events SET stream=?1 WHERE rowid=(SELECT rowid FROM agent_events WHERE session=?2 ORDER BY time_ns DESC,rowid DESC LIMIT 1)",rusqlite::params![stream,session])?;
+            return Ok(());
+        }
+    }
+    c.execute(
+        "INSERT INTO agent_events VALUES (?,?,?,?)",
+        rusqlite::params![session, db::now_ns(), code, stream],
+    )?;
+    Ok(())
+}
+
 impl Db {
     async fn metadata<T: serde::Serialize + Send + 'static>(
         &self,
@@ -162,7 +190,28 @@ impl agent_server::Agent for Db {
         &self,
         req: Request<PAgentInfo>,
     ) -> Result<Response<PResult>, Status> {
-        self.metadata(req, "agent", String::new()).await
+        let agent = Agent::from(&req)?;
+        let info = req.into_inner();
+        self.write(move |tx| {
+            tx.register(
+                &agent.service,
+                &agent.session,
+                "agent",
+                "",
+                serde_json::to_string(&info)?,
+            )?;
+            let code = if info.end_timestamp == 0 {
+                10100
+            } else if info.end_status == 201 {
+                10201
+            } else {
+                10200
+            };
+            lifecycle(tx, &agent.session, code, 0)
+        })
+        .await
+        .map_err(failure)?;
+        Ok(success())
     }
     type PingSessionStream = tokio_stream::wrappers::ReceiverStream<Result<PPing, Status>>;
     async fn ping_session(
@@ -170,11 +219,17 @@ impl agent_server::Agent for Db {
         req: Request<Streaming<PPing>>,
     ) -> Result<Response<Self::PingSessionStream>, Status> {
         let agent = Agent::from(&req)?;
+        let token = db::now_ns();
+        let session = agent.session.clone();
+        self.write(move |tx| lifecycle(tx, &session, 10100, token))
+            .await
+            .map_err(failure)?;
         let mut stream = req.into_inner();
         let db = self.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             let mut last = None;
+            let mut code = 10201;
             loop {
                 let msg = tokio::select! {
                     _=tx.closed()=>break,
@@ -182,7 +237,10 @@ impl agent_server::Agent for Db {
                 };
                 let ping = match msg {
                     Ok(Some(ping)) => ping,
-                    Ok(None) => break,
+                    Ok(None) => {
+                        code = 10200;
+                        break;
+                    }
                     Err(e) => {
                         let _ = tx.send(Err(e)).await;
                         break;
@@ -200,6 +258,12 @@ impl agent_server::Agent for Db {
                     }).await {eprintln!("agent heartbeat: {e}");}
                     last = Some(std::time::Instant::now());
                 }
+            }
+            if let Err(e) = db
+                .write(move |tx| lifecycle(tx, &agent.session, code, token))
+                .await
+            {
+                eprintln!("agent disconnect: {e}");
             }
         });
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
