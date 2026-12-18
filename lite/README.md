@@ -2,6 +2,14 @@
 
 Run a collector, web API, Pinpoint React UI and hourly retention job in one Rust process with a local SQLite WAL database. The binary embeds the unchanged Pinpoint v4.0.1 React app built from `web-frontend/src/main/v3/apps/web`.
 
+## Storage upgrade and performance
+
+Before the first upgrade, stop the old writer and use SQLite's `.backup` command to save a restorable copy. The first open upgrades the database to schema version 2 and builds map indexes and one-minute summaries from retained spans and chunks. This runs in a transaction before the HTTP listener starts. Allow disk space for indexes, summary data and the WAL. Older binaries refuse a version 2 file. To roll back, use a separate copy of the backup and the old binary.
+
+Server maps, service maps and node/link statistics read persisted minute totals. Partial minutes and trace filters use indexed per-span and per-call columns. A late parent, child, chunk or retention deletion refreshes the affected minutes in the write transaction. Four read-only connections can reuse prepared queries while SQLite serializes writes. Native streaming RPCs collect up to 64 messages, stopping after 2 ms or once buffered messages reach 512 KiB. Explicit span batches and OTLP exports retain their request boundaries.
+
+See the [measurements and reproduction steps](parity/PERFORMANCE.md) for query speed, write overhead and memory use.
+
 ## Build from the repository root
 
 Use Rust 1.84.1 or newer, a C compiler for bundled SQLite, libcurl and platform TLS development libraries (on Debian install pkg-config, libcurl4-openssl-dev and libssl-dev), protoc with its standard includes, Node 22.12+ and Yarn Classic. The UI build uses the existing v3 workspace lockfile. Run it before compiling or testing Rust and again after changes to the UI or Inspector YAML definitions.

@@ -13,7 +13,7 @@ The [source inventory](INVENTORY.md) links controller declarations and agent RPC
 | realtime, channel, redis | [commands](../src/native/commands.rs), [realtime](../src/web/pinpoint/realtime.rs) | Local agent registry, echo, dumps and active-thread WebSocket. Echo and both empty dump variants were replayed. No cross-collector routing. |
 | basic-login, user, service-module, feature-flag | [login](../src/web/login.rs), [settings](../src/web/pinpoint/settings.rs), [configuration](../src/web/pinpoint.rs) | Optional bcrypt and JWT cookies, users, membership, admin and service operations. Login accounts come from deployment settings. No external identity provider or tenant isolation guarantee. |
 | alarm, alarm-batch-starter, batch, batch-alarmsender, webhook | [alarm](../src/web/pinpoint/alarm.rs), [delivery](../src/web/pinpoint/alarm/delivery.rs), [settings](../src/web/pinpoint/settings.rs) | Legacy and current rules, templates, channels, evaluation, history, delivery retries. Loopback SMTP and HTTP only. Live comparison runs without a Java batch scheduler. |
-| commons, commons-server, commons-timeseries, datasource, commons-hbase, commons-mybatis, hbase, pinot | [schema](../src/schema.sql), [db](../src/db.rs), [query](../src/query.rs) | SQLite transactions, retention, daily counts of distinct connected agent IDs and query-time rollups. No HBase migration, Spark or Pinot batch runtime, Kafka replication, distributed locks or failover. |
+| commons, commons-server, commons-timeseries, datasource, commons-hbase, commons-mybatis, hbase, pinot | [schema](../src/schema.sql), [db](../src/db.rs), [query](../src/query.rs) | SQLite transactions, retention, daily counts of distinct connected agent IDs and [transactional map rollups](PERFORMANCE.md). No HBase migration, Spark or Pinot batch runtime, Kafka replication, distributed locks or failover. |
 | annotations, banner, build tooling, test infrastructure | [build.rs](../build.rs), [tests](../src/tests.rs), [Cluster.java](Cluster.java) | Java libraries and build plugins are not deployed in Lite. Original frontend assets, service labels and chart descriptors are build inputs. |
 
 ## Local checks
@@ -28,7 +28,7 @@ lite/parity/run.sh
 git diff --exit-code v4.0.1 -- web-frontend
 ```
 
-The Maven selection ran 145 tests with 144 passed and one skipped. The Maven launcher used JDK 21. The Java 11 toolchain path was mapped to JDK 17 on the test machine, so this run cannot certify a Java 11 runtime. The default Rust suite passed 17 tests. The remaining ignored Rust test needs Java fixtures and passed through run.sh. That test uses selected upstream classes and a mock user service. It is separate from the live replay.
+The Maven selection ran 145 tests with 144 passed and one skipped. The Maven launcher used JDK 21. The Java 11 toolchain path was mapped to JDK 17 on the test machine, so this run cannot certify a Java 11 runtime. The default Rust suite passed 20 tests after the map storage upgrade. The remaining ignored Rust test needs Java fixtures and passed through run.sh. That test uses selected upstream classes and a mock user service. It is separate from the live replay.
 
 ## Live replay
 

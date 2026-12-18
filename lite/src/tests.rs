@@ -1081,3 +1081,193 @@ async fn otlp_distribution_charts_and_negative_contracts() {
         assert_eq!(body["detail"], detail);
     }
 }
+
+#[tokio::test]
+async fn map_cache_migration_boundaries_and_retention() {
+    use db::TraceStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let span = |t: i64, ms: i64| db::Span {
+        trace_id: t.to_string(),
+        span_id: "1".into(),
+        service: "shop".into(),
+        application: "shop".into(),
+        start_ns: t * 1000000,
+        duration_ns: ms * 1000000,
+        error: t == 120000,
+        payload: json!({"application_service_type":1001,"accept_event":{}}),
+        ..Default::default()
+    };
+    {
+        let mut c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(include_str!("schema.sql")).unwrap();
+        c.execute_batch("PRAGMA user_version=1; COMMIT").unwrap();
+        let tx = c.transaction().unwrap();
+        for (t, ms) in [
+            (1, 3),
+            (5, 5),
+            (9, 7),
+            (60000, 1300),
+            (119999, 3400),
+            (120000, 9),
+            (120001, 6000),
+        ] {
+            tx.append_span(span(t, ms)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let db = Db::open(path.clone()).unwrap();
+    let query =
+        |a, b| format!("/api/serverMap?applicationName=shop&serviceTypeName=JAVA&from={a}&to={b}");
+    for (a, b, count, sum, peak) in [
+        (0, 120001, 7, 10724, 6000),
+        (5, 8, 1, 5, 5),
+        (5, 120000, 5, 4721, 3400),
+        (60000, 119999, 2, 4700, 3400),
+        (6, 119998, 2, 1307, 1300),
+    ] {
+        let v = get(&db, &query(a, b)).await;
+        let nodes = v["applicationMapData"]["nodeDataArray"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        for node in nodes {
+            assert_eq!(node["totalCount"], count);
+            assert_eq!(node["responseStatistics"]["Sum"], sum);
+            assert_eq!(node["responseStatistics"]["Max"], peak);
+            assert_eq!(node["responseStatistics"]["Avg"], sum / count);
+        }
+    }
+    let before = get(&db, &query(0, 120001)).await;
+    db.write(move |tx| tx.append_span(span(1, 9999)))
+        .await
+        .unwrap();
+    assert!(db
+        .write(|tx| -> anyhow::Result<()> {
+            tx.execute("DELETE FROM spans", [])?;
+            anyhow::bail!("rollback")
+        })
+        .await
+        .is_err());
+    drop(db);
+    let db = Db::open(path).unwrap();
+    assert_eq!(before, get(&db, &query(0, 120001)).await);
+    db.expire(1).await.unwrap();
+    db.read(|c| {
+        for table in ["map_minutes", "map_facts", "map_pending", "map_dirty"] {
+            assert_eq!(
+                c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn late_map_dependencies_replace_placeholders() {
+    use db::TraceStore;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("late.db")).unwrap();
+    let chunk = |dest: &str, next: i64| {
+        json!({"span_event":[{"service_type":2101,"end_elapsed":10,
+        "next_event":{"field":{"MessageEvent":{"next_span_id":next,"destination_id":dest,"end_point":"db:3306"}}}}]}).to_string()
+    };
+    let span = |id: &str, app: &str, parent: Option<&str>, t: i64| db::Span {
+        trace_id: "trace".into(),
+        span_id: id.into(),
+        parent_id: parent.map(str::to_owned),
+        service: "shop".into(),
+        application: app.into(),
+        start_ns: t * 1000000,
+        duration_ns: 20000000,
+        payload: json!({"application_service_type":1001}),
+        ..Default::default()
+    };
+    db.write(move |tx| {
+        tx.append_chunk("trace", "1", 1, chunk("placeholder", 2))?;
+        tx.append_span(span("1", "front", Some("0"), 123))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let path = "/api/serverMap?applicationName=front&serviceTypeName=JAVA&from=0&to=180000";
+    assert!(get(&db, path).await.to_string().contains("placeholder"));
+    db.write(move |tx| {
+        tx.append_span(span("2", "child", Some("1"), 60100))?;
+        tx.append_span(span("0", "parent", None, 120100))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let map = get(&db, path).await;
+    assert!(!map.to_string().contains("placeholder"));
+    assert_eq!(
+        map["applicationMapData"]["linkDataArray"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    for _ in 0..2 {
+        db.write(move |tx| tx.append_chunk("trace", "1", 2, chunk("mysql", -1)))
+            .await
+            .unwrap();
+    }
+    let map = get(&db, path).await;
+    let links = map["applicationMapData"]["linkDataArray"]
+        .as_array()
+        .unwrap();
+    assert_eq!(links.len(), 3);
+    assert!(links.iter().all(|e| e["totalCount"] == 1));
+    db.write(|tx| {
+        tx.execute("DELETE FROM spans WHERE span_id='2'", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(get(&db, path).await.to_string().contains("placeholder"));
+}
+
+#[tokio::test]
+#[allow(deprecated)] // Exercise the legacy streaming RPC still used by older agents.
+async fn stream_flushes_valid_prefix_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("stream.db")).unwrap();
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(span_server::SpanServer::new(db.clone()))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(socket)),
+    );
+    let mut client = span_client::SpanClient::connect(url).await.unwrap();
+    let frames = (1..=70).map(|id| PSpanMessage {
+        field: Some(Field::Span(PSpan {
+            transaction_id: Some(PTransactionId {
+                agent_id: "a".into(),
+                agent_start_time: 1,
+                sequence: id,
+            }),
+            span_id: id,
+            parent_span_id: -1,
+            elapsed: if id == 70 { -1 } else { 2 },
+            ..Default::default()
+        })),
+    });
+    let mut req = tonic::Request::new(tokio_stream::iter(frames));
+    req.metadata_mut().insert("agentid", "a".parse().unwrap());
+    assert!(client.send_span(req).await.is_err());
+    db.read(|c| {
+        assert_eq!(
+            c.query_row("SELECT sum(samples) FROM map_minutes", [], |r| r
+                .get::<_, i64>(0))?,
+            69
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    server.abort();
+}

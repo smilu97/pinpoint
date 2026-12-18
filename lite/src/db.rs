@@ -17,6 +17,7 @@ pub struct Db {
     writer: Arc<Mutex<Connection>>,
     pending: Arc<Semaphore>,
     readers: Arc<Semaphore>,
+    idle: Arc<Mutex<Vec<Connection>>>,
 }
 
 #[derive(Default)]
@@ -65,6 +66,36 @@ pub struct Filter {
     pub q: Option<String>,
 }
 
+// Run inside the ingestion transaction, so readers see raw spans and their
+// minute cache at the same revision. Rebuild only minutes affected by edits.
+fn flush_maps(c: &Connection) -> Result<()> {
+    if !c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM map_pending)")?
+        .query_row([], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(());
+    }
+    let last: i64 = c.query_row("SELECT coalesce(max(seq),0) FROM map_facts", [], |r| {
+        r.get(0)
+    })?;
+    for statement in include_str!("project.sql").trim().split_terminator(';') {
+        c.prepare_cached(statement)?.execute([])?;
+    }
+    let aggregate = include_str!("rollup.sql");
+    c.prepare_cached(&aggregate.replace("/* range */", "seq>?1"))?
+        .execute([last])?;
+    let mut dirty = c.prepare_cached("SELECT minute FROM map_dirty")?;
+    let mut rebuild =
+        c.prepare_cached(&aggregate.replace("/* range */", "accepted_ms BETWEEN ?1 AND ?2"))?;
+    for minute in dirty.query_map([], |r| r.get::<_, i64>(0))? {
+        let m = minute?;
+        c.execute("DELETE FROM map_minutes WHERE minute=?", [m])?;
+        rebuild.execute([m * 60000, m * 60000 + 59999])?;
+    }
+    c.execute("DELETE FROM map_dirty", [])?;
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: PathBuf) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -80,17 +111,23 @@ impl Db {
             "PINPOINT_DB must be an empty file or a Pinpoint Lite database"
         );
         ensure!(
-            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? <= 1,
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? <= 2,
             "newer database schema"
         );
         conn.execute_batch(include_str!("schema.sql"))?;
+        if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? < 2 {
+            conn.execute_batch(include_str!("map.sql"))?;
+            flush_maps(&conn)?;
+        }
+        conn.execute_batch("COMMIT;")?;
         Ok(Self {
             path: Arc::new(path),
             commands: Default::default(),
             collector: Default::default(),
             writer: Arc::new(Mutex::new(conn)),
             pending: Arc::new(Semaphore::new(8)),
-            readers: Arc::new(Semaphore::new(3)),
+            readers: Arc::new(Semaphore::new(4)),
+            idle: Default::default(),
         })
     }
 
@@ -107,6 +144,7 @@ impl Db {
                 .map_err(|_| anyhow::anyhow!("writer failed"))?;
             let tx = conn.transaction()?;
             let result = f(&tx)?;
+            flush_maps(&tx)?;
             tx.commit()?;
             Ok(result)
         })
@@ -121,11 +159,21 @@ impl Db {
             tokio::time::timeout(Duration::from_secs(2), self.readers.clone().acquire_owned())
                 .await??;
         let path = self.path.clone();
+        let idle = self.idle.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut conn = Connection::open_with_flags(&*path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let tx = conn.transaction()?;
-            f(&tx)
+            let mut conn = match idle.lock().unwrap().pop() {
+                Some(c) => c,
+                None => Connection::open_with_flags(&*path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            };
+            let result = {
+                let tx = conn.transaction()?;
+                f(&tx)
+            };
+            if conn.is_autocommit() {
+                idle.lock().unwrap().push(conn);
+            }
+            result
         })
         .await?
     }

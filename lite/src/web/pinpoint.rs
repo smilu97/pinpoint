@@ -171,6 +171,7 @@ mod inspector;
 mod maps;
 mod metrics;
 mod realtime;
+mod rollup;
 mod settings;
 mod transaction;
 type Params = BTreeMap<String, String>;
@@ -327,6 +328,13 @@ impl LinkStats {
         result
     }
 }
+#[derive(Clone, Copy)]
+struct Sample {
+    bin: usize,
+    count: u64,
+    total: i64,
+    peak: i64,
+}
 impl Stats {
     fn slots(&self, n: usize) -> Vec<f64> {
         (0..n)
@@ -338,27 +346,22 @@ impl Stats {
             })
             .collect()
     }
-    fn add(&mut self, index: usize, ms: i64, error: bool) {
-        let bin = if error {
-            4
-        } else if ms <= 1000 {
-            0
-        } else if ms <= 3000 {
-            1
-        } else if ms <= 5000 {
-            2
-        } else {
-            3
-        };
-        self.counts[bin] += 1;
+    fn add(&mut self, index: usize, sample: Sample) {
+        let Sample {
+            bin,
+            count,
+            total,
+            peak,
+        } = sample;
+        self.counts[bin] += count;
         let row = self.series.entry(index).or_default();
-        row[bin] += 1;
-        row[8] += 1;
-        row[7] += ms as u64;
-        row[6] = row[6].max(ms as u64);
+        row[bin] += count;
+        row[8] += count;
+        row[7] += total as u64;
+        row[6] = row[6].max(peak as u64);
         row[5] = row[7] / row[8];
-        self.sum += ms;
-        self.max = self.max.max(ms);
+        self.sum += total;
+        self.max = self.max.max(peak);
     }
     fn view(&self, n: usize) -> Value {
         let total = self.counts.iter().sum::<u64>();
@@ -601,32 +604,16 @@ fn query_range(
     let n = times.len();
     let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
     let mut links: BTreeMap<(String, String), LinkStats> = BTreeMap::new();
-    let time_column = if q.trace_view || path.ends_with("applicationData") {
-        "s.start_ns/1000000"
+    let mut stmt = c.prepare_cached(&rollup::select(path, q, map))?;
+    let app = (!map).then(|| target.rsplit_once('^').map_or(target, |p| p.0));
+    let mut rows = if stmt.parameter_count() == 8 {
+        let (first, last) = rollup::bounds(c, from, to)?;
+        stmt.query(params![
+            from, to, q.agent_id, app, q.traces, q.service, first, last
+        ])?
     } else {
-        "s.accepted_ms"
+        stmt.query(params![from, to, q.agent_id, app, q.traces, q.service])?
     };
-    let trace_filter = if q.traces.is_some() {
-        "s.trace_id IN (SELECT value FROM json_each(?5))"
-    } else {
-        "?5 IS NULL"
-    };
-    let mut stmt = c.prepare(&format!("SELECT s.application,s.service,coalesce(json_extract(s.payload,'$.application_service_type'),0),
-            coalesce(json_extract(s.session,'$[2]'),s.application),{time_column},s.duration_ns/1000000,s.error,s.trace_id,
-            p.application,coalesce(json_extract(p.payload,'$.application_service_type'),0),p.service,coalesce(json_extract(p.session,'$[2]'),p.application),
-            CASE WHEN ?3 THEN s.payload END,s.parent_id,
-            CASE WHEN ?3 THEN (SELECT json_group_array(json(payload)) FROM chunks WHERE trace_id=s.trace_id AND span_id=s.span_id) END
-            FROM web_spans s LEFT JOIN spans p ON ?3 AND p.trace_id=s.trace_id AND p.span_id=s.parent_id
-            WHERE {time_column} BETWEEN ?1 AND ?2 AND (?3 OR s.application=?4)
-            AND {trace_filter} AND (?6 IS NULL OR s.service=?6) ORDER BY {time_column} DESC"))?;
-    let mut rows = stmt.query(params![
-        from,
-        to,
-        map,
-        target.rsplit_once('^').map_or(target, |p| p.0),
-        q.traces,
-        q.service
-    ])?;
     let mut dots: Vec<Value> = vec![];
     let mut groups = BTreeMap::new();
     let mut ids = BTreeMap::new();
@@ -651,9 +638,6 @@ fn query_range(
             continue;
         }
         let agent: String = r.get(3)?;
-        if q.agent_id.as_ref().is_some_and(|a| a != &agent) {
-            continue;
-        }
         let t: i64 = r.get(4)?;
         let ms: i64 = r.get(5)?;
         let error: bool = r.get(6)?;
@@ -710,119 +694,82 @@ fn query_range(
             }
             continue;
         }
-        let node = nodes.entry(id.clone()).or_insert_with(|| Node {
-            info: json!({"applicationName":app,"serviceName":svc,
-                "serviceType":kind(code),"serviceTypeCode":code,"nodeCategory":"SERVER"}),
+        let role: i64 = r.get(8)?;
+        let peer: String = r.get(9)?;
+        let ty: i64 = r.get(10)?;
+        let host: String = r.get(12)?;
+        let mut sample = Sample {
+            bin: r.get(13)?,
+            count: r.get(14)?,
+            total: ms,
+            peak: r.get(15)?,
+        };
+        if role == 2 {
+            if details {
+                sample.bin = if error { 4 } else { 0 };
+                sample.total = 0;
+                sample.peak = 0;
+            }
+            let label = kind(ty).trim_end_matches("_EXECUTE_QUERY");
+            let dest = if services {
+                format!("{svc}^{peer}^{label}")
+            } else {
+                format!("{peer}^{label}")
+            };
+            let category = match ty {
+                2000..=2999 => "DATABASE",
+                8000..=8999 => "CACHE",
+                _ => "UNKNOWN",
+            };
+            let node=nodes.entry(dest.clone()).or_insert_with(||Node{info:json!({"applicationName":peer,"serviceName":svc,"serviceType":label,"serviceTypeCode":ty,"nodeCategory":category}),..Default::default()});
+            node.stats.add(x, sample);
+            let edge = links.entry((id, dest)).or_default();
+            edge.total.add(x, sample);
+            if !host.is_empty() {
+                node.agents.entry(host.clone()).or_default().add(x, sample);
+                if details {
+                    edge.target.entry(host).or_default().add(x, sample);
+                }
+            }
+            if q.link_key.is_some() || details {
+                edge.source.entry(agent).or_default().add(x, sample);
+            }
+            continue;
+        }
+        let node=nodes.entry(id.clone()).or_insert_with(||Node{
+            info:json!({"applicationName":app,"serviceName":svc,"serviceType":kind(code),"serviceTypeCode":code,"nodeCategory":"SERVER"}),
             ..Default::default()
         });
-        node.stats.add(x, ms, error);
-        node.agents
-            .entry(agent.clone())
-            .or_default()
-            .add(x, ms, error);
-        if map {
-            let data: Value = serde_json::from_str(&r.get::<_, String>(12)?)?;
-            let chunks: Vec<Value> = serde_json::from_str(&r.get::<_, String>(14)?)?;
-            if r.get::<_, Option<String>>(13)?.is_none()
-                && data["accept_event"].is_object()
-                && data["accept_event"]["parent_info"].is_null()
-            {
-                let user = format!(
-                    "{}_{}^USER",
-                    id.trim_end_matches(&format!("^{}", kind(code))),
-                    kind(code)
-                );
-                let node=nodes.entry(user.clone()).or_insert_with(||Node{info:json!({"applicationName":"USER","serviceName":svc,"serviceType":"USER","serviceTypeCode":2,"nodeCategory":"UNDEFINED"}),..Default::default()});
-                node.stats.add(x, ms, error);
-                let edge = links.entry((user, id.clone())).or_default();
-                edge.total.add(x, ms, error);
-                if details {
-                    edge.source
-                        .entry(agent.clone())
-                        .or_default()
-                        .add(x, ms, error);
-                    edge.target
-                        .entry(agent.clone())
-                        .or_default()
-                        .add(x, ms, error);
-                }
-            }
-            for event in std::iter::once(&data)
-                .chain(&chunks)
-                .flat_map(|g| g["span_event"].as_array().into_iter().flatten())
-            {
-                let Some(msg) = event.pointer("/next_event/field/MessageEvent") else {
-                    continue;
-                };
-                let Some(name) = msg["destination_id"].as_str().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let ty = event["service_type"].as_i64().unwrap_or_default();
-                if msg["next_span_id"]
-                    .as_i64()
-                    .is_some_and(|v| v != 0 && v != -1)
-                    && c.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM spans WHERE trace_id=? AND span_id=?)",
-                        params![r.get::<_, String>(7)?, msg["next_span_id"].to_string()],
-                        |row| row.get::<_, bool>(0),
-                    )?
-                {
-                    continue;
-                }
-                let label = kind(ty).trim_end_matches("_EXECUTE_QUERY");
-                let dest = if services {
-                    format!("{svc}^{name}^{label}")
-                } else {
-                    format!("{name}^{label}")
-                };
-                let category = match ty {
-                    2000..=2999 => "DATABASE",
-                    8000..=8999 => "CACHE",
-                    _ => "UNKNOWN",
-                };
-                let node=nodes.entry(dest.clone()).or_insert_with(||Node{info:json!({"applicationName":name,"serviceName":svc,"serviceType":label,"serviceTypeCode":ty,"nodeCategory":category}),..Default::default()});
-                let elapsed = if details {
-                    0
-                } else {
-                    event["end_elapsed"].as_i64().unwrap_or_default().max(0)
-                };
-                let failed = !event["exception_info"].is_null();
-                node.stats.add(x, elapsed, failed);
-                if let Some(host) = msg["end_point"].as_str().filter(|v| !v.is_empty()) {
-                    node.agents
-                        .entry(host.into())
-                        .or_default()
-                        .add(x, elapsed, failed);
-                }
-                let edge = links.entry((id.clone(), dest)).or_default();
-                edge.total.add(x, elapsed, failed);
-                if details {
-                    if let Some(host) = msg["end_point"].as_str().filter(|v| !v.is_empty()) {
-                        edge.target
-                            .entry(host.into())
-                            .or_default()
-                            .add(x, elapsed, failed);
-                    }
-                }
-                if q.link_key.is_some() || details {
-                    edge.source
-                        .entry(agent.clone())
-                        .or_default()
-                        .add(x, elapsed, failed);
-                }
-            }
+        node.stats.add(x, sample);
+        node.agents.entry(agent.clone()).or_default().add(x, sample);
+        if !map {
+            continue;
         }
-        if let Some(parent) = r.get::<_, Option<String>>(8)? {
+        if role == 1 {
+            let user = format!(
+                "{}_{}^USER",
+                id.trim_end_matches(&format!("^{}", kind(code))),
+                kind(code)
+            );
+            let node=nodes.entry(user.clone()).or_insert_with(||Node{info:json!({"applicationName":"USER","serviceName":svc,"serviceType":"USER","serviceTypeCode":2,"nodeCategory":"UNDEFINED"}),..Default::default()});
+            node.stats.add(x, sample);
+            let edge = links.entry((user, id)).or_default();
+            edge.total.add(x, sample);
+            if details {
+                edge.source.entry(agent.clone()).or_default().add(x, sample);
+                edge.target.entry(agent).or_default().add(x, sample);
+            }
+        } else if !peer.is_empty() {
             let source = if services {
-                format!("{}^{parent}^{}", r.get::<_, String>(10)?, kind(r.get(9)?))
+                format!("{}^{peer}^{}", r.get::<_, String>(11)?, kind(ty))
             } else {
-                format!("{parent}^{}", kind(r.get(9)?))
+                format!("{peer}^{}", kind(ty))
             };
             let link = links.entry((source, id)).or_default();
-            link.total.add(x, ms, error);
+            link.total.add(x, sample);
             if details || q.filter.is_some() || q.link_key.is_some() {
-                link.source.entry(r.get(11)?).or_default().add(x, ms, error);
-                link.target.entry(agent).or_default().add(x, ms, error);
+                link.source.entry(host).or_default().add(x, sample);
+                link.target.entry(agent).or_default().add(x, sample);
             }
         }
     }

@@ -65,5 +65,3 @@ CREATE TABLE IF NOT EXISTS notification_outbox(
     content TEXT NOT NULL, due INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS delivery_due ON notification_outbox(due);
-PRAGMA user_version=1;
-COMMIT;

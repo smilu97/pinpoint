@@ -63,7 +63,9 @@ span = spans.PSpan(
         )
     ],
 )
-annotations = "--annotations" in sys.argv
+stream = "--stream" in sys.argv
+benchmark = "--benchmark" in sys.argv or stream
+annotations = benchmark or "--annotations" in sys.argv
 if annotations:
     span.err = 1
     span.exceptionInfo.intValue = 13
@@ -79,7 +81,18 @@ if annotations:
     event.exceptionInfo.intValue = 13
     event.exceptionInfo.stringValue.value = "bad value"
 
-batch = spans.PSpanMessageBatch(span=[spans.PSpanMessage(span=span)])
+batches = []
+for i in range(5000 if benchmark else 1):
+    if i % 100 == 0:
+        batches.append(spans.PSpanMessageBatch())
+    if benchmark:
+        span.transactionId.sequence = i + 1
+        span.startTime = now - 5000 + i
+        span.elapsed = 100 + i % 700
+        span.err = int(i % 20 == 0)
+        if not span.err:
+            span.ClearField("exceptionInfo")
+    batches[-1].span.add().span.CopyFrom(span)
 meta = [
     ("agentid", agent),
     ("applicationname", app),
@@ -140,15 +153,33 @@ def feed(offset):
             ]:
                 if not send(data, metadata=meta, timeout=10).success:
                     raise RuntimeError(data)
-        result = rpc.SpanStub(c).SendSpanBatch(batch, metadata=meta, timeout=10)
-        if result.partial_success.rejected_spans:
-            raise RuntimeError(result)
+        collector = rpc.SpanStub(c)
+        begin = time.perf_counter()
+        if stream:
+            collector.SendSpan(
+                (msg for batch in batches for msg in batch.span),
+                metadata=meta,
+                timeout=60,
+            )
+        else:
+            for batch in batches:
+                result = collector.SendSpanBatch(batch, metadata=meta, timeout=20)
+                if result.partial_success.rejected_spans:
+                    raise RuntimeError(result)
+        if benchmark:
+            print(
+                "Stream" if stream else "Batch acknowledgements",
+                offset,
+                time.perf_counter() - begin,
+                file=sys.stderr,
+            )
         rpc.StatStub(b).SendAgentStat(iter([point]), metadata=meta, timeout=10)
         list(pings)
 
 
-with ThreadPoolExecutor(max_workers=2) as workers:
-    list(workers.map(feed, (10000, 20000)))
+offsets = (10000, 20000, 30000) if benchmark else (10000, 20000)
+with ThreadPoolExecutor(max_workers=len(offsets)) as workers:
+    list(workers.map(feed, offsets))
 print(
     json.dumps(
         {

@@ -161,6 +161,55 @@ fn lifecycle(
 }
 
 impl Db {
+    async fn ingest_stream<T: prost::Message + 'static>(
+        &self,
+        req: Request<Streaming<T>>,
+        save: fn(&Agent, &rusqlite::Transaction<'_>, T) -> Result<()>,
+    ) -> Result<Response<()>, Status> {
+        let agent = Agent::from(&req)?;
+        let mut stream = req.into_inner();
+        while let Some(first) = stream.message().await? {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2);
+            let mut size = first.encoded_len();
+            let mut batch = vec![first];
+            let mut end = None;
+            while batch.len() < 64 && size < 512 * 1024 {
+                match tokio::time::timeout_at(deadline, stream.message()).await {
+                    Ok(Ok(Some(msg))) => {
+                        size += msg.encoded_len();
+                        batch.push(msg);
+                    }
+                    Ok(result) => {
+                        end = Some(result);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let agent = agent.clone();
+            self.write(move |tx| {
+                // A malformed packet must not roll back earlier valid packets from this stream.
+                for msg in batch {
+                    tx.execute_batch("SAVEPOINT packet")?;
+                    if let Err(e) = save(&agent, tx, msg) {
+                        tx.execute_batch("ROLLBACK TO packet; RELEASE packet")?;
+                        return Ok(Err(e));
+                    }
+                    tx.execute_batch("RELEASE packet")?;
+                }
+                Ok(Ok(()))
+            })
+            .await
+            .map_err(failure)?
+            .map_err(failure)?;
+            if let Some(result) = end {
+                result?;
+                break;
+            }
+        }
+        Ok(Response::new(()))
+    }
+
     async fn metadata<T: serde::Serialize + Send + 'static>(
         &self,
         req: Request<T>,
@@ -350,15 +399,7 @@ impl span_server::Span for Db {
         &self,
         req: Request<Streaming<PSpanMessage>>,
     ) -> Result<Response<()>, Status> {
-        let agent = Agent::from(&req)?;
-        let mut stream = req.into_inner();
-        while let Some(msg) = stream.message().await? {
-            let agent = agent.clone();
-            self.write(move |tx| agent.span(tx, msg))
-                .await
-                .map_err(failure)?;
-        }
-        Ok(Response::new(()))
+        self.ingest_stream(req, |a, t, m| a.span(t, m)).await
     }
 }
 #[tonic::async_trait]
@@ -367,15 +408,7 @@ impl stat_server::Stat for Db {
         &self,
         req: Request<Streaming<PStatMessage>>,
     ) -> Result<Response<()>, Status> {
-        let agent = Agent::from(&req)?;
-        let mut stream = req.into_inner();
-        while let Some(msg) = stream.message().await? {
-            let agent = agent.clone();
-            self.write(move |tx| agent.stat(tx, msg))
-                .await
-                .map_err(failure)?;
-        }
-        Ok(Response::new(()))
+        self.ingest_stream(req, |a, t, m| a.stat(t, m)).await
     }
 }
 
