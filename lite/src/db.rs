@@ -113,7 +113,9 @@ impl Db {
         &self,
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let permit = self.readers.clone().try_acquire_owned()?;
+        let permit =
+            tokio::time::timeout(Duration::from_secs(2), self.readers.clone().acquire_owned())
+                .await??;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;

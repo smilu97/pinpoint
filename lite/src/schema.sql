@@ -11,6 +11,13 @@ CREATE TABLE IF NOT EXISTS spans(
 CREATE INDEX IF NOT EXISTS span_time ON spans(start_ns);
 CREATE INDEX IF NOT EXISTS service_time ON spans(service,start_ns);
 
+-- Older native spans and OTLP records only have the source timestamp.
+CREATE VIEW IF NOT EXISTS web_spans AS SELECT *,
+    coalesce(json_extract(payload,'$.collector_accept_time'),start_ns/1000000) AS accepted_ms
+    FROM spans;
+CREATE INDEX IF NOT EXISTS span_accepted ON spans(
+    coalesce(json_extract(payload,'$.collector_accept_time'),start_ns/1000000));
+
 -- Chunks may arrive before the owning span. Keep their independent time base.
 CREATE TABLE IF NOT EXISTS chunks(
     trace_id TEXT NOT NULL, span_id TEXT NOT NULL, start_ns INTEGER NOT NULL,

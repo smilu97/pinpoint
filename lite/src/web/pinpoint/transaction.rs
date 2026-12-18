@@ -1,0 +1,407 @@
+use super::*;
+use axum::{routing::post, Form};
+use rusqlite::{Connection, Row};
+
+pub fn routes() -> Router<Db> {
+    Router::new()
+        .route("/api/heatmap/drag", get(drag))
+        .route("/api/transactionmetadata", post(metadata_form))
+        .route("/api/transaction/metadata", get(metadata))
+        .route("/api/transaction/trace", get(detail))
+        .route("/api/trace", get(detail))
+        .route("/api/transaction/traceViewerData", get(detail))
+        .route("/api/traceViewerData", get(detail))
+        .route("/api/transaction/traceServerMap", get(trace_map))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Trace {
+    trace_id: String,
+    span_id: Option<String>,
+    agent_id: Option<String>,
+    focus_timestamp: Option<i64>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Drag {
+    #[serde(skip)]
+    service: Option<String>,
+    application: String,
+    service_type_name: Option<String>,
+    service_type_code: Option<i64>,
+    x1: i64,
+    x2: i64,
+    y1: i64,
+    y2: i64,
+    agent_id: Option<String>,
+    dot_status: Option<bool>,
+    limit: Option<usize>,
+}
+
+const FIELDS:&str="SELECT trace_id,span_id,name,application,start_ns/1000000,duration_ns/1000000,error,
+    json_extract(session,'$[2]'),json_extract(payload,'$.accept_event.end_point'),
+    json_extract(payload,'$.accept_event.remote_addr'),coalesce(json_extract(payload,'$.application_service_type'),0),accepted_ms FROM web_spans ";
+fn entry(r: &Row) -> rusqlite::Result<Value> {
+    let t: i64 = r.get(4)?;
+    Ok(
+        json!({"traceId":r.get::<_,String>(0)?,"spanId":r.get::<_,String>(1)?,
+        "application":r.get::<_,String>(2)?,"applicationName":r.get::<_,String>(3)?,"startTime":t,
+        "collectorAcceptTime":r.get::<_,i64>(11)?,"elapsed":r.get::<_,i64>(5)?,"exception":r.get::<_,i64>(6)?,
+        "agentId":r.get::<_,Option<String>>(7)?,"agentName":null,"endpoint":r.get::<_,Option<String>>(8)?,
+        "remoteAddr":r.get::<_,Option<String>>(9)?,"serviceType":kind(r.get(10)?)}),
+    )
+}
+async fn drag(
+    State(db): State<Db>,
+    headers: axum::http::HeaderMap,
+    Query(mut d): Query<Drag>,
+) -> Api {
+    d.service = service_header(&headers)?;
+    let (from, to) = (d.x1.min(d.x2), d.x2.max(d.x1));
+    let limit = d.limit.unwrap_or(50).min(10000);
+    if from < 0 || to > i64::MAX / 1000000 || limit == 0 || d.application.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    db.read(move |c| drag_rows(c, &d, from, to, limit))
+        .await
+        .map(Json)
+        .map_err(unavailable)
+}
+fn drag_rows(c: &Connection, d: &Drag, from: i64, to: i64, limit: usize) -> anyhow::Result<Value> {
+    let mut stmt=c.prepare(&format!("{FIELDS} WHERE application=?1 AND accepted_ms BETWEEN ?2 AND ?3
+            AND duration_ns/1000000 BETWEEN ?4 AND ?5 AND (?6 IS NULL OR json_extract(session,'$[2]')=?6)
+            AND (?7 IS NULL OR error!=?7) AND (?8 IS NULL OR service=?8) ORDER BY accepted_ms DESC"))?;
+    let rows = stmt.query_map(
+        params![
+            d.application,
+            from,
+            to,
+            d.y1.min(d.y2),
+            d.y1.max(d.y2),
+            d.agent_id,
+            d.dot_status,
+            d.service
+        ],
+        entry,
+    )?;
+    let mut list = vec![];
+    let ty = d
+        .service_type_name
+        .as_deref()
+        .or_else(|| d.service_type_code.map(kind));
+    for row in rows {
+        let mut v = row?;
+        if ty.is_some_and(|t| v["serviceType"] != t) {
+            continue;
+        }
+        v.as_object_mut().unwrap().remove("applicationName");
+        v.as_object_mut().unwrap().remove("serviceType");
+        list.push(v);
+        if list.len() == limit {
+            break;
+        }
+    }
+    let oldest = list
+        .last()
+        .and_then(|v| v["collectorAcceptTime"].as_i64())
+        .unwrap_or(from);
+    Ok(json!({"complete":list.len()<limit,"resultFrom":oldest,"metadata":list}))
+}
+fn lookup(c: &Connection, id: &str, span: Option<&str>) -> anyhow::Result<Vec<Value>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "{FIELDS} WHERE trace_id=?1 AND (?2 IS NULL OR span_id=?2) ORDER BY start_ns"
+    ))?;
+    let rows = stmt.query_map(params![id, span], entry)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+async fn metadata(State(db): State<Db>, Query(q): Query<Trace>) -> Api {
+    db.read(move |c| {
+        let rows = lookup(c, &q.trace_id, q.span_id.as_deref())?;
+        Ok(json!({"metadata":rows,"complete":true,"resultFrom":0}))
+    })
+    .await
+    .map(Json)
+    .map_err(unavailable)
+}
+async fn metadata_form(State(db): State<Db>, Form(f): Form<BTreeMap<String, String>>) -> Api {
+    let mut hints = vec![];
+    for i in 0..10000 {
+        let (Some(id), Some(t), Some(ms)) = (
+            f.get(&format!("I{i}")),
+            f.get(&format!("T{i}")),
+            f.get(&format!("R{i}")),
+        ) else {
+            break;
+        };
+        let number = |s: &String| s.parse::<i64>().map_err(|_| StatusCode::BAD_REQUEST);
+        hints.push((id.clone(), number(t)?, number(ms)?));
+    }
+    db.read(move |c| {
+        let mut rows = vec![];
+        for (id, t, ms) in hints {
+            let values = lookup(c, &id, None)?;
+            if let Some(v) = values.into_iter().find(|v| {
+                v["collectorAcceptTime"] == t
+                    && v["elapsed"] == ms
+                    && f.get("ApplicationName")
+                        .is_none_or(|a| v["applicationName"] == *a)
+            }) {
+                rows.push(v)
+            }
+        }
+        Ok(json!({"metadata":rows}))
+    })
+    .await
+    .map(Json)
+    .map_err(unavailable)
+}
+async fn trace_map(State(db): State<Db>, Query(q): Query<Trace>) -> Api {
+    db.read(move |c| {
+        let rows = lookup(c, &q.trace_id, None)?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let from = first["startTime"].as_i64().unwrap();
+        let to = rows.last().unwrap()["startTime"]
+            .as_i64()
+            .unwrap()
+            .saturating_add(1);
+        anyhow::ensure!(from >= 0 && to <= i64::MAX / 1_000_000);
+        let key = format!(
+            "{}^{}",
+            first["applicationName"].as_str().unwrap(),
+            first["serviceType"].as_str().unwrap()
+        );
+        let search = Search {
+            trace: Some(q.trace_id.clone()),
+            bidirectional: Some(true),
+            callee_range: Some(255),
+            ..Default::default()
+        };
+        let mut map = query_range(c, &search, "/serverMap", key, from, to)?;
+        map["transactionId"] = json!(q.trace_id);
+        map["spanId"] = json!(q
+            .span_id
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(-1));
+        Ok(Some(map))
+    })
+    .await
+    .map_err(unavailable)?
+    .map(Json)
+    .ok_or(StatusCode::NOT_FOUND)
+}
+
+const COLUMNS:&str="begin end excludeFromTimeline applicationName tab id parentId isMethod hasChild title arguments executeTime gap elapsedTime barWidth executionMilliseconds simpleClassName methodType apiType agent hasException isAuthorized agentName lineNumber location applicationServiceType errorKey serviceName gapNanos elapsedTimeNanos executionNanos beginOffsetNanos endOffsetNanos";
+struct Frame<'a> {
+    span: &'a Value,
+    parent: Option<usize>,
+    title: String,
+    start: i64,
+    end: i64,
+    error: bool,
+    data: &'a Value,
+}
+fn millis(v: &Value) -> i64 {
+    v.as_f64().unwrap_or(0.) as i64
+}
+fn frames(spans: &[Value]) -> Vec<Frame<'_>> {
+    let mut frames = vec![];
+    let mut ids = BTreeMap::new();
+    for s in spans {
+        let root = frames.len();
+        ids.insert(s["id"].as_str().unwrap(), root);
+        let start = millis(&s["start"]);
+        frames.push(Frame {
+            span: s,
+            parent: None,
+            title: s["name"].as_str().unwrap_or("").into(),
+            start,
+            end: start.saturating_add(millis(&s["duration"])),
+            error: s["error"] == 1,
+            data: &s["data"],
+        });
+        for group in std::iter::once(&s["data"]).chain(s["chunks"].as_array().into_iter().flatten())
+        {
+            let mut t = group["key_time"]
+                .as_i64()
+                .filter(|t| *t > 0)
+                .unwrap_or(start);
+            let mut stack: Vec<(i64, usize)> = vec![];
+            let mut depth = 1;
+            for event in group["span_event"].as_array().into_iter().flatten() {
+                t = t.saturating_add(millis(&event["start_elapsed"]));
+                if let Some(d) = event["depth"].as_i64().filter(|d| *d > 0) {
+                    depth = d;
+                }
+                while stack.last().is_some_and(|(d, _)| *d >= depth) {
+                    stack.pop();
+                }
+                let parent = stack.last().map_or(root, |x| x.1);
+                stack.push((depth, frames.len()));
+                let title = event["method"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("API {}", event["api_id"]));
+                frames.push(Frame {
+                    span: s,
+                    parent: Some(parent),
+                    title,
+                    start: t,
+                    end: t.saturating_add(millis(&event["end_elapsed"]).max(0)),
+                    error: !event["exception_info"].is_null(),
+                    data: event,
+                });
+            }
+        }
+    }
+    for f in &mut frames {
+        if f.parent.is_none() {
+            f.parent = f.span["parent"]
+                .as_str()
+                .and_then(|id| ids.get(id).copied());
+        }
+    }
+    frames
+}
+fn tree(spans: &[Value], q: &Trace) -> Value {
+    let frames = frames(spans);
+    let start = frames.iter().map(|f| f.start).min().unwrap();
+    let end = frames.iter().map(|f| f.end).max().unwrap();
+    let mut children = vec![vec![]; frames.len() + 1];
+    let mut focus = 0;
+    for (i, f) in frames.iter().enumerate() {
+        children[f.parent.map_or(0, |p| p + 1)].push(i);
+        if !std::ptr::eq(f.data, &f.span["data"]) {
+            continue;
+        }
+        if q.span_id.as_ref().is_some_and(|id| f.span["id"] == *id)
+            || (q.span_id.is_none()
+                && q.agent_id.as_ref().is_some_and(|id| f.span["agent"] == *id)
+                && q.focus_timestamp
+                    .is_none_or(|t| millis(&f.span["start"]) == t))
+        {
+            focus = i;
+        }
+    }
+    for list in &mut children {
+        list.sort_by_key(|&i| frames[i].start);
+    }
+    let mut stack: Vec<_> = children[0].iter().rev().map(|&i| (i, 0usize)).collect();
+    let mut rows = vec![];
+    let mut index = json!({});
+    for (i, k) in COLUMNS.split_whitespace().enumerate() {
+        index[k] = json!(i);
+    }
+    let ns = |ms: i64| ms.saturating_mul(1000000);
+    let mut last = start;
+    while let Some((i, depth)) = stack.pop() {
+        let f = &frames[i];
+        let s = f.span;
+        let elapsed = f.end.saturating_sub(f.start);
+        let mut own = elapsed;
+        let mut covered = f.start;
+        for &j in &children[i + 1] {
+            let child = &frames[j];
+            own -= f
+                .end
+                .min(child.end)
+                .saturating_sub(covered.max(child.start))
+                .max(0);
+            covered = covered.max(child.end);
+        }
+        let gap = f.start.saturating_sub(last);
+        last = f.start;
+        let agent = s["agent"]
+            .as_str()
+            .unwrap_or_else(|| s["application"].as_str().unwrap_or(""));
+        let args = if f.data["annotation"].is_null() {
+            String::new()
+        } else {
+            f.data["annotation"].to_string()
+        };
+        let ty = kind(millis(&s["data"]["application_service_type"]));
+        rows.push(json!([
+            f.start,
+            f.end,
+            false,
+            s["application"],
+            depth,
+            i + 1,
+            f.parent.map(|p| p + 1),
+            true,
+            !children[i + 1].is_empty(),
+            f.title,
+            args,
+            f.start,
+            gap,
+            elapsed,
+            0,
+            own,
+            "",
+            0,
+            "",
+            agent,
+            f.error,
+            true,
+            null,
+            -1,
+            "",
+            ty,
+            null,
+            s["service"],
+            ns(gap),
+            ns(elapsed),
+            ns(own),
+            ns(f.start.saturating_sub(start)),
+            ns(f.end.saturating_sub(start))
+        ]));
+        stack.extend(children[i + 1].iter().rev().map(|&j| (j, depth + 1)));
+    }
+    let s = frames[focus].span;
+    json!({"transactionId":q.trace_id,"spanId":s["id"].as_str().and_then(|id|id.parse::<i64>().ok()).unwrap_or(-1),
+        "agentId":s["agent"],"agentName":null,"applicationName":s["application"],"serviceName":s["service"],
+        "serviceType":kind(millis(&s["data"]["application_service_type"])),"uri":s["name"],
+        "completeState":if rows.len()==frames.len() && children[0].len()==1 && frames[children[0][0]].span["parent"].is_null(){"Complete"}else{"Progress"},
+        "callStackStart":start,"callStackEnd":end,"callTreeTimelineEnd":end,"callTreeTimelineDurationNanos":ns(end.saturating_sub(start)),
+        "focusCallStackId":focus+1,"callStackIndex":index,"callStack":rows,"loggingTransactionInfo":false,
+        "logLinkEnable":false,"logButtonName":"","disableButtonMessage":"","logPageUrl":""})
+}
+fn flame(spans: &[Value]) -> Value {
+    let mut threads = BTreeMap::new();
+    let events:Vec<_>=frames(spans).iter().enumerate().map(|(i,f)|{
+        let next=threads.len();
+        let thread=*threads.entry(f.span["id"].as_str()).or_insert(next);
+        let app=f.span["application"].as_str().unwrap_or("");
+        json!({"cat":"Trace","tid":thread,"pid":"","id":"","ph":"X","s":"p",
+            "name":format!("[{app}] {}",f.title),"cname":if f.error{"terrible"}else{""},
+            "ts":f.start.saturating_mul(1000),"dur":f.end.saturating_sub(f.start).saturating_mul(1000),
+            "args":{"id":(i+1).to_string(),"parentId":f.parent.map_or_else(||"null".to_owned(),|p|(p+1).to_string()),"API Type":"","Application Name":app}})
+    }).collect();
+    json!({"traceEvents":events})
+}
+async fn detail(
+    State(db): State<Db>,
+    OriginalUri(uri): OriginalUri,
+    Query(q): Query<Trace>,
+) -> Api {
+    if q.trace_id.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let result = db
+        .read(move |c| {
+            let data = query::trace(c, q.trace_id.clone())?;
+            Ok(data["spans"].as_array().filter(|s| !s.is_empty()).map(|s| {
+                if uri.path().ends_with("/traceViewerData") {
+                    flame(s)
+                } else {
+                    tree(s, &q)
+                }
+            }))
+        })
+        .await
+        .map_err(unavailable)?;
+    result.map(Json).ok_or(StatusCode::NOT_FOUND)
+}

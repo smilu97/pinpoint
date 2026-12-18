@@ -1,6 +1,6 @@
 # Pinpoint Lite
 
-Run a collector, read API, React explorer and hourly retention job in one Rust process with a local SQLite WAL database. The explorer uses the Pinpoint v4.0.1 CallTreeCore component. The other upstream applications remain available as separate builds.
+Run a collector, read API, Pinpoint React UI and hourly retention job in one Rust process with a local SQLite WAL database. The binary embeds the unchanged Pinpoint v4.0.1 React app built from `web-frontend/src/main/v3/apps/web`.
 
 ## Build from the repository root
 
@@ -15,7 +15,7 @@ cargo build --locked --release --manifest-path lite/Cargo.toml
 ./lite/target/release/pinpoint-lite
 ```
 
-Only the resulting executable and a writable local data directory are needed at runtime. Open http://127.0.0.1:8080. Lists refresh every three seconds while Live is checked.
+Only the resulting executable and a writable local data directory are needed at runtime. Open http://127.0.0.1:8080. Select an application and a time range. Drag over points in the scatter chart to open the transaction list.
 
 For a local checkout workflow with six instrumented services and automatic HTTP traffic, follow the [demo guide](demo/README.md). The demo starts its own Lite process.
 
@@ -50,7 +50,22 @@ EOF
 curl -fsS 'http://127.0.0.1:8080/api/traces?service=demo'
 ```
 
-## Queries and storage
+## Pinpoint Web API compatibility
+
+This build targets the stock server map and transaction screens. The React app makes its usual same-origin requests. The Rust routes currently match 15 of the 69 unique paths declared with LOCAL_API_PATH in the v4.0.1 UI EndPoints.ts file. This counts paths only. Query options, response content and error details can still differ.
+
+| Screen | Routes under /api |
+| --- | --- |
+| Startup | GET configuration, serverTime, applications (ETag and clearCache) |
+| Server map | GET servermap/serverMap, histogram/statistics, histogram/statistics/links, getApdexScore |
+| Scatter | GET getScatterData, heatmap/applicationData, heatmap/drag |
+| Transactions | POST transactionmetadata (URL-encoded form), GET transaction/metadata, transaction/trace, transaction/traceServerMap, transaction/traceViewerData |
+
+The server map derives application links from recorded parent spans. It omits uninstrumented external services. Native spans store collector arrival time. Older records and OTLP spans use span start time for scatter queries. Without a pServiceName header, applications with the same name and service type are grouped across services. Service type names cover the demo agents. Agent status is unknown. Call trees and flame graphs approximate native event timing and omit asynchronous links. The server map uses minute-based buckets and a two-day query limit.
+
+Inspector, service maps, filtered maps, linked traces, real-time commands, alarms, administration and user management are incomplete or unavailable. Unknown API routes return HTTP 404. The React source is unchanged, so some menu items can still lead to unsupported calls.
+
+## Additional Lite queries and storage
 
 List requests return up to 100 recent results. Common filters are service, from (inclusive) and to (exclusive) in Unix milliseconds.
 
@@ -60,6 +75,4 @@ List requests return up to 100 recent results. Common filters are service, from 
 - GET /api/metrics/minutes requires service and name. It summarizes numeric OTLP samples per minute and label list using min, max, average and count. Cumulative counters are raw samples.
 - GET /api/logs supports a body substring q, minimum numeric severity and trace_id.
 
-A transaction commits each unary export or stream message. The first span per trace ID and span ID wins. Repeated identical chunks with the same key time are ignored. Logs and metric samples are append-only and retries may duplicate them. Eight outstanding writes and three reads are admitted per process. Saturation returns HTTP 503 or gRPC UNAVAILABLE. Keep exports below 4 MiB decompressed and narrow queries that exceed the 16 MiB result budget.
-
-This first SQLite implementation covers transaction search, a basic span and method tree, metric samples and log inspection. Full upstream Web API compatibility, cross-thread async stitching, remote profiler commands, alarms, user management and historical imports are outside this build.
+A transaction commits each unary export or stream message. The first span per trace ID and span ID wins. Repeated identical chunks with the same key time are ignored. Logs and metric samples are append-only and retries may duplicate them. Eight outstanding writes and three reads are admitted per process. Reads wait up to two seconds for a slot. Saturation returns HTTP 503 or gRPC UNAVAILABLE. Keep exports below 4 MiB decompressed and narrow queries that exceed the 16 MiB result budget.

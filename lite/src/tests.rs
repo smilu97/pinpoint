@@ -186,3 +186,124 @@ fn refuse_an_unrelated_sqlite_file() {
         0
     );
 }
+
+#[tokio::test]
+async fn stock_react_server_map_to_call_tree() {
+    use db::TraceStore;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("pinpoint.db")).unwrap();
+    db.write(|tx| {
+        for (app, code, id, parent, t) in [
+            ("front", 1400, "1", None, 100),
+            ("orders", 1800, "-42", Some("1"), 105),
+        ] {
+            tx.append_span(db::Span {
+                trace_id: "agent^20^7".into(),
+                span_id: id.into(),
+                parent_id: parent.map(str::to_owned),
+                application: app.into(),
+                service: "demo".into(),
+                name: "/checkout".into(),
+                start_ns: t * 1000000,
+                duration_ns: 12000000,
+                error: true,
+                session: Some(json!(["demo", app, "agent", "20"]).to_string()),
+                payload: json!({"application_service_type":code,"collector_accept_time":t+10}),
+            })?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let args =
+        "applicationName=front&serviceTypeName=NODE&from=19700101T000000Z&to=19700101T000001Z";
+    let map = get(
+        &db,
+        &format!("/api/servermap/serverMap?{args}&callerRange=1&calleeRange=1"),
+    )
+    .await;
+    assert_eq!(
+        map["applicationMapData"]["linkDataArray"][0]["key"],
+        "front^NODE~orders^GO"
+    );
+    let h = get(
+        &db,
+        &format!("/api/histogram/statistics?{args}&nodeKey=front%5ENODE"),
+    )
+    .await;
+    assert_eq!(h["agentHistogram"]["agent"]["Error"], 1);
+    assert_eq!(h["instanceErrorCount"], 1);
+    let dots=get(&db,"/api/getScatterData?application=front&serviceTypeName=NODE&from=19700101T000000.050Z&to=1000&limit=100&xGroupUnit=10&yGroupUnit=5").await;
+    assert_eq!(dots["scatter"]["dotList"], json!([[60, 12, 0, 7, 0, 1]]));
+    assert_eq!(
+        dots["scatter"]["metadata"]["0"],
+        json!(["agent", "agent", 20])
+    );
+    let drag=get(&db,"/api/heatmap/drag?application=front&serviceTypeName=NODE&x1=50&x2=120&y1=0&y2=30&dotStatus=false").await;
+    assert_eq!(drag["metadata"][0]["traceId"], "agent^20^7");
+    let trace = "traceId=agent%5E20%5E7&spanId=-42&agentId=agent";
+    let tree = get(&db, &format!("/api/transaction/trace?{trace}")).await;
+    let col = |k: &str| tree["callStackIndex"][k].as_u64().unwrap() as usize;
+    assert_eq!(
+        tree["callStack"][1][col("parentId")],
+        tree["callStack"][0][col("id")]
+    );
+    assert_eq!(tree["callStack"][1][col("applicationName")], "orders");
+    assert_eq!(tree["callStack"][1][col("beginOffsetNanos")], 5000000);
+    let events = get(&db, &format!("/api/transaction/traceViewerData?{trace}")).await;
+    assert_eq!(events["traceEvents"][1]["ts"], 105000);
+    let meta = get(&db, &format!("/api/transaction/metadata?{trace}")).await;
+    assert_eq!(meta["metadata"][0]["spanId"], "-42");
+    let app = web::router().with_state(db);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/transactionmetadata")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "ApplicationName=orders&I0=agent%5E20%5E7&T0=115&R0=12",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(value["metadata"], meta["metadata"]);
+    let list = app
+        .clone()
+        .oneshot(
+            Request::get("/api/applications")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let repeat = app
+        .clone()
+        .oneshot(
+            Request::get("/api/applications")
+                .header("If-None-Match", &list.headers()["etag"])
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeat.status(), StatusCode::NOT_MODIFIED);
+    for (url, status) in [
+        ("/api/getScatterData?from=bad", 400),
+        ("/api/transactionmetadata", 405),
+        ("/api/missing", 404),
+        ("/serverMap/front@NODE", 200),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(Request::get(url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), status);
+        if status != 200 {
+            assert_eq!(r.headers()["content-type"], "application/problem+json");
+        }
+    }
+}

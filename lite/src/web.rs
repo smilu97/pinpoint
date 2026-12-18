@@ -3,7 +3,7 @@ use crate::query;
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
-    response::Html,
+    response::IntoResponse,
     routing::get,
     Json, Router,
 };
@@ -70,30 +70,57 @@ async fn aggregate(State(db): State<Db>, Query(f): Query<Filter>) -> Api {
         .map_err(unavailable)?;
     Ok(Json(Value::Array(rows)))
 }
+mod pinpoint;
+
+async fn api_errors(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let uri = req.uri().clone();
+    let method = req.method().to_string();
+    let mut result = next.run(req).await;
+    let status = result.status();
+    if uri.path().starts_with("/api") && (status.is_client_error() || status.is_server_error()) {
+        let mut parameters = std::collections::BTreeMap::<String, Vec<String>>::new();
+        if let Ok(Query(pairs)) = Query::<Vec<(String, String)>>::try_from_uri(&uri) {
+            for (key, value) in pairs {
+                parameters.entry(key).or_default().push(value);
+            }
+        }
+        let title = status.canonical_reason().unwrap_or("Error");
+        let body = serde_json::json!({"type":"about:blank","title":title,"status":status.as_u16(),
+            "detail":title,"instance":uri.path(),"method":method,"parameters":parameters,
+            "hostname":std::env::var("HOSTNAME").unwrap_or_else(|_|"localhost".to_owned())});
+        *result.body_mut() = axum::body::Body::from(body.to_string());
+        result.headers_mut().remove(header::CONTENT_LENGTH);
+        result.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/problem+json"),
+        );
+    }
+    result
+}
+
+fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    include!(concat!(env!("OUT_DIR"), "/assets.rs"))
+}
+async fn frontend(uri: axum::http::Uri) -> Result<impl IntoResponse, StatusCode> {
+    let path = uri.path();
+    let (mime, data) = asset(path)
+        .or_else(|| {
+            if path.starts_with("/api") || path.starts_with("/assets/") || path.starts_with("/img/")
+            {
+                None
+            } else {
+                asset("/index.html")
+            }
+        })
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(([(header::CONTENT_TYPE, mime)], data))
+}
 pub fn router() -> Router<Db> {
-    Router::new()
-        .route(
-            "/",
-            get(|| async { Html(include_str!("../web/index.html")) }),
-        )
-        .route(
-            "/lite.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript")],
-                    include_str!("../web/dist/lite.js"),
-                )
-            }),
-        )
-        .route(
-            "/lite.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css")],
-                    include_str!("../web/dist/lite.css"),
-                )
-            }),
-        )
+    pinpoint::routes()
+        .fallback(get(frontend))
         .route("/api/traces", get(traces))
         .route("/api/traces/:id", get(trace))
         .route("/api/metrics", get(metrics))
@@ -108,4 +135,5 @@ pub fn router() -> Router<Db> {
                     .map_err(unavailable)
             }),
         )
+        .layer(axum::middleware::from_fn(api_errors))
 }

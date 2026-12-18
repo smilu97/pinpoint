@@ -7,7 +7,7 @@ sh lite/demo/setup.sh
 python3 lite/demo/run.py
 ```
 
-Open http://127.0.0.1:8080 and select a six-span checkout. The driver sends a POST to the gateway roughly every two seconds. Quotes skip payment. Every tenth request simulates a payment timeout with a 503, which travels back as a 502. Select Errors and Search to find those calls. Metrics arrive in batches, so allow a minute for all six agents to report.
+Open [OrdersGo](http://127.0.0.1:8080/serverMap/OrdersGo@GO) to see the gateway and four downstream services. Drag over points in the scatter plot, then select a /checkout row to inspect Call Tree, Server Map and Flame Graph. The driver sends a POST to the gateway roughly every two seconds. Quotes skip payment. Every tenth request simulates a payment timeout with a 503, which travels back as a 502. Red points indicate failures. Metrics arrive in batches, so allow a minute for all six agents to report. Raw stats are available at [the Lite metrics endpoint](http://127.0.0.1:8080/api/metrics).
 
 | Port | Service | Runtime and agent |
 | --- | --- | --- |

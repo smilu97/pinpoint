@@ -55,6 +55,8 @@ impl Agent {
         match msg.field.ok_or_else(|| anyhow::anyhow!("empty span"))? {
             Field::Span(s) => {
                 ensure!(s.elapsed >= 0, "negative duration");
+                let mut payload = json!(s);
+                payload["collector_accept_time"] = json!(db::now_ns() / 1_000_000);
                 tx.append_span(db::Span {
                     trace_id: self.trace_id(s.transaction_id.clone())?,
                     span_id: s.span_id.to_string(),
@@ -71,7 +73,7 @@ impl Agent {
                     duration_ns: i64::from(s.elapsed) * 1_000_000,
                     error: s.err != 0 || s.exception_info.is_some(),
                     session: Some(self.session.clone()),
-                    payload: json!(s),
+                    payload,
                 })?;
             }
             Field::SpanChunk(c) => {
