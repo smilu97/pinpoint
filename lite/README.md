@@ -1,10 +1,10 @@
 # Pinpoint Lite
 
-Run a collector, read API, Pinpoint React UI and hourly retention job in one Rust process with a local SQLite WAL database. The binary embeds the unchanged Pinpoint v4.0.1 React app built from `web-frontend/src/main/v3/apps/web`.
+Run a collector, web API, Pinpoint React UI and hourly retention job in one Rust process with a local SQLite WAL database. The binary embeds the unchanged Pinpoint v4.0.1 React app built from `web-frontend/src/main/v3/apps/web`.
 
 ## Build from the repository root
 
-Use Rust 1.84.1 or newer, a C compiler for bundled SQLite, protoc with its standard includes, Node 22.12+ and Yarn Classic. The UI build uses the existing v3 workspace lockfile. Run it before compiling or testing Rust and again after UI edits.
+Use Rust 1.84.1 or newer, a C compiler for bundled SQLite, protoc with its standard includes, Node 22.12+ and Yarn Classic. The UI build uses the existing v3 workspace lockfile. Run it before compiling or testing Rust and again after changes to the UI or Inspector YAML definitions.
 
 ```sh
 git submodule update --init grpc/grpc-idl
@@ -24,19 +24,21 @@ For a local checkout workflow with six instrumented services and automatic HTTP 
 | PINPOINT_BIND | 127.0.0.1 | IP address for all six listeners |
 | PINPOINT_DB | data/pinpoint.db | Dedicated SQLite file relative to the working directory |
 | PINPOINT_DAYS | 7 | Event-time retention in days, 1 through 36500 |
+| PINPOINT_SERVICE_MAP | false | Set to true to default to Service Map in place of Server Map |
+| PINPOINT_ADMIN_PASSWORD | unset | Enables the two admin deletion endpoints when set to a non-empty password |
 
-Use trusted local clients. All listeners are plaintext and unauthenticated. Anyone with access can read telemetry or submit data. Payloads can include SQL, exception messages, process arguments and request attributes. Filter sensitive fields before export and restrict access to the data directory. SQLite reuses space freed by retention. Agent and method metadata and service names persist independently of telemetry expiration.
+Use trusted local clients. All listeners are plaintext and unauthenticated. Anyone with access can read or submit telemetry, request thread dumps and change user, dashboard and alarm settings. Only admin deletions check the password. The stock client sends this password in a query string, so avoid URL logging. Keep channel credentials out of settings, which are stored as plaintext. Payloads can include SQL, exception messages, process arguments and request attributes. Filter sensitive fields before export and restrict access to the data directory. SQLite reuses space freed by retention. Agent and method metadata and service names persist independently of telemetry expiration.
 
 ## Ingest
 
 | Port | Protocol |
 | --- | --- |
-| 9991 | Pinpoint gRPC agent registration, ping, command handshake and metadata |
+| 9991 | Pinpoint gRPC agent registration, ping, profiler commands and metadata |
 | 9992 | Native stat stream including URI stats |
 | 9993 | Native span batches and streams, including chunks |
 | 4317 | OTLP gRPC traces, metrics and logs |
 | 4318 | OTLP HTTP POST to /v1/traces, /v1/metrics and /v1/logs with application/json or application/x-protobuf |
-| 8080 | Explorer and read API |
+| 8080 | React, HTTP API and active-thread WebSocket |
 
 Use a service and application name with Java 4.0.1, Go 2.0 or Node.js 2.0 and point their collector host at 127.0.0.1. Services register automatically. For OTLP the service uses the pinpoint.serviceName resource attribute with service.name as fallback.
 
@@ -52,18 +54,27 @@ curl -fsS 'http://127.0.0.1:8080/api/traces?service=demo'
 
 ## Pinpoint Web API compatibility
 
-This build targets the stock server map and transaction screens. The React app makes its usual same-origin requests. The Rust routes currently match 15 of the 69 unique paths declared with LOCAL_API_PATH in the v4.0.1 UI EndPoints.ts file. This counts paths only. Query options, response content and error details can still differ.
+The compatibility target is the unmodified v4.0.1 React client. The route test checks all 69 unique paths declared under LOCAL_API_PATH in EndPoints.ts. It checks registration only. The integration tests exercise selected requests, persistence, rule evaluation and live gRPC commands. The wider Java API and exact response equivalence remain unverified.
 
-| Screen | Routes under /api |
+| Screen | SQLite and collector behavior |
 | --- | --- |
-| Startup | GET configuration, serverTime, applications (ETag and clearCache) |
-| Server map | GET servermap/serverMap, histogram/statistics, histogram/statistics/links, getApdexScore |
-| Scatter | GET getScatterData, heatmap/applicationData, heatmap/drag |
-| Transactions | POST transactionmetadata (URL-encoded form), GET transaction/metadata, transaction/trace, transaction/traceServerMap, transaction/traceViewerData |
+| Server Map and Service Map | Application discovery, caller and callee links, filtered traces, node and link histograms, Apdex, heatmap and scatter selection |
+| Transactions | Metadata, call tree, flame graph, trace maps and linked trace requests, SQL and MongoDB parameter display |
+| Inspector | Agent registration, status timeline, runtime information, application and agent charts, live counts and thread dumps when supported by the agent |
+| URL Statistic | Native URI histograms when available. Falls back to sampled spans for missing or unclassified URIs |
+| Error Analysis | Grouping, charts and trace lookup from failed spans and associated native exception records |
+| OpenTelemetry Metric | Metric and label discovery, time series, saved dashboards by service and application |
+| Infrastructure | Host groups from service names, hosts from registered agents, CPU, heap, thread and descriptor charts from native stats |
+| Administration and Configuration | Users, groups, memberships, services, installation information, agent and application removal, webhooks, channels, templates, alarm rules, state and history |
 
-The server map derives application links from recorded parent spans. It omits uninstrumented external services. Native spans store collector arrival time. Older records and OTLP spans use span start time for scatter queries. Without a pServiceName header, applications with the same name and service type are grouped across services. Service type names cover the demo agents. Agent status is unknown. Call trees and flame graphs approximate native event timing and omit asynchronous links. The server map uses minute-based buckets and a two-day query limit.
+In Configuration → Experimental, Service Map switches the original UI between the two map modes. Browser preferences can override the server default. Without a pServiceName header, applications sharing a name and type are grouped across services. Removing an application hides its index entry until new traffic arrives. It preserves historical telemetry.
 
-Inspector, service maps, filtered maps, linked traces, real-time commands, alarms, administration and user management are incomplete or unavailable. Unknown API routes return HTTP 404. The React source is unchanged, so some menu items can still lead to unsupported calls.
+### Differences to consider
+
+- Map queries cover up to two days. Links use recorded parent spans and omit uninstrumented external calls. Native scatter uses collector arrival time, with span start time for OTLP and older data. Asynchronous event timing and linked call trees are approximate. Only known service type codes have labels.
+- Agent state uses the latest registration, ping, span or stat with a 90-second timeout. Event history is inferred from sessions. Chart sampling, aggregation and infrastructure coverage differ from running the Java analytics modules and a separate host collector.
+- The alarm monitor checks due rules every ten seconds. It records local transitions and history. Channel configuration is persistent. There is no outbound SMS, email or webhook delivery. Unsupported conditions can produce CHECK_FAILED.
+- The settings and metadata tables persist beyond telemetry expiration. Protect the SQLite file and its WAL. Keep the listeners on loopback.
 
 ## Additional Lite queries and storage
 

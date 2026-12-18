@@ -20,6 +20,9 @@ fn main() {
 fn assets(dir: &std::path::Path, entries: &mut String) {
     for entry in std::fs::read_dir(dir).expect("run node web/build.mjs first") {
         let path = entry.unwrap().path();
+        if path.ends_with("inspector.json") {
+            continue;
+        }
         if path.is_dir() {
             assets(&path, entries);
             continue;

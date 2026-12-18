@@ -123,7 +123,10 @@ fn metrics(tx: &Transaction, req: ExportMetricsServiceRequest) -> Result<()> {
                     .data
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("missing metric data"))?;
-                let mut info = json!({"metric":m,"resource":group.resource,"scope":scope.scope});
+                let mut info = json!({"metric":m,"resource":group.resource,"scope":scope.scope,
+                    "application": label(&group.resource,"service.name").unwrap_or_else(||service.clone()),
+                    "agent": label(&group.resource,"service.instance.id"),
+                    "host":label(&group.resource,"host.name")});
                 let (kind, temporality, monotonic) = match &data {
                     Data::Gauge(_) => ("gauge", 0, false),
                     Data::Sum(s) => ("sum", s.aggregation_temporality, s.is_monotonic),

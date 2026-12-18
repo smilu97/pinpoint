@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 
 #[derive(Clone)]
 pub struct Db {
+    pub commands: Arc<crate::native::CommandHub>,
     path: Arc<PathBuf>,
     writer: Arc<Mutex<Connection>>,
     pending: Arc<Semaphore>,
@@ -84,6 +85,7 @@ impl Db {
         conn.execute_batch(include_str!("schema.sql"))?;
         Ok(Self {
             path: Arc::new(path),
+            commands: Default::default(),
             writer: Arc::new(Mutex::new(conn)),
             pending: Arc::new(Semaphore::new(8)),
             readers: Arc::new(Semaphore::new(3)),

@@ -164,13 +164,47 @@ impl agent_server::Agent for Db {
     ) -> Result<Response<PResult>, Status> {
         self.metadata(req, "agent", String::new()).await
     }
-    type PingSessionStream = Streaming<PPing>;
+    type PingSessionStream = tokio_stream::wrappers::ReceiverStream<Result<PPing, Status>>;
     async fn ping_session(
         &self,
         req: Request<Streaming<PPing>>,
     ) -> Result<Response<Self::PingSessionStream>, Status> {
-        Agent::from(&req)?;
-        Ok(Response::new(req.into_inner()))
+        let agent = Agent::from(&req)?;
+        let mut stream = req.into_inner();
+        let db = self.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut last = None;
+            loop {
+                let msg = tokio::select! {
+                    _=tx.closed()=>break,
+                    msg=stream.message()=>msg,
+                };
+                let ping = match msg {
+                    Ok(Some(ping)) => ping,
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                };
+                if tx.send(Ok(ping)).await.is_err() {
+                    break;
+                }
+                // An idle agent can keep its ping stream open without reporting spans or stats.
+                if last.is_none_or(|t: std::time::Instant| t.elapsed().as_secs() >= 30) {
+                    let session = agent.session.clone();
+                    if let Err(e)=db.write(move|c|{
+                        c.execute("UPDATE metadata SET updated=unixepoch() WHERE session=? AND kind='agent'",[session])?;
+                        Ok(())
+                    }).await {eprintln!("agent heartbeat: {e}");}
+                    last = Some(std::time::Instant::now());
+                }
+            }
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
     }
 }
 #[tonic::async_trait]
@@ -281,48 +315,5 @@ impl stat_server::Stat for Db {
     }
 }
 
-// Agents keep the command stream open even when no realtime view is attached.
-// Consume the capability handshake until the agent disconnects.
-type Commands =
-    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<PCmdRequest, Status>> + Send>>;
-#[tonic::async_trait]
-impl profiler_command_service_server::ProfilerCommandService for Db {
-    type HandleCommandStream = Commands;
-    type HandleCommandV2Stream = Commands;
-    async fn handle_command(
-        &self,
-        req: Request<Streaming<PCmdMessage>>,
-    ) -> Result<Response<Commands>, Status> {
-        self.handle_command_v2(req).await
-    }
-    async fn handle_command_v2(
-        &self,
-        req: Request<Streaming<PCmdMessage>>,
-    ) -> Result<Response<Commands>, Status> {
-        use tokio_stream::StreamExt;
-        Agent::from(&req)?;
-        let stream = req.into_inner().filter_map(|item| item.err().map(Err));
-        Ok(Response::new(Box::pin(stream)))
-    }
-    async fn command_echo(&self, _: Request<PCmdEchoResponse>) -> Result<Response<()>, Status> {
-        Err(Status::unimplemented("no active command"))
-    }
-    async fn command_stream_active_thread_count(
-        &self,
-        _: Request<Streaming<PCmdActiveThreadCountRes>>,
-    ) -> Result<Response<()>, Status> {
-        Err(Status::unimplemented("realtime commands disabled"))
-    }
-    async fn command_active_thread_dump(
-        &self,
-        _: Request<PCmdActiveThreadDumpRes>,
-    ) -> Result<Response<()>, Status> {
-        Err(Status::unimplemented("realtime commands disabled"))
-    }
-    async fn command_active_thread_light_dump(
-        &self,
-        _: Request<PCmdActiveThreadLightDumpRes>,
-    ) -> Result<Response<()>, Status> {
-        Err(Status::unimplemented("realtime commands disabled"))
-    }
-}
+mod commands;
+pub use commands::CommandHub;

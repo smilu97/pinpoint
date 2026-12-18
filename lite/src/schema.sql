@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS metrics(
     value REAL, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS metric_time ON metrics(time_ns);
+CREATE INDEX IF NOT EXISTS stat_agent_time ON metrics(json_extract(payload,'$.agent'),time_ns) WHERE name='agent.stat';
 CREATE INDEX IF NOT EXISTS series_time ON metrics(service,name,time_ns);
 CREATE TABLE IF NOT EXISTS logs(
     service TEXT NOT NULL, time_ns INTEGER NOT NULL, trace_id TEXT, span_id TEXT,
@@ -45,5 +46,12 @@ CREATE TABLE IF NOT EXISTS metadata(
     PRIMARY KEY(session,kind,id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS services(name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS settings(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, service TEXT NOT NULL, kind TEXT NOT NULL,
+    key TEXT NOT NULL, data TEXT NOT NULL CHECK(json_valid(data)), UNIQUE(service,kind,key)
+);
+CREATE INDEX IF NOT EXISTS app_time ON spans(application,start_ns);
+CREATE INDEX IF NOT EXISTS session_time ON spans(session,start_ns);
+CREATE INDEX IF NOT EXISTS otlp_names ON metrics(json_extract(payload,'$.application'),name,time_ns) WHERE json_extract(payload,'$.kind') IS NOT NULL;
 PRAGMA user_version=1;
 COMMIT;

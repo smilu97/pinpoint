@@ -307,3 +307,479 @@ async fn stock_react_server_map_to_call_tree() {
         }
     }
 }
+
+async fn send(db: &Db, method: &str, url: &str, body: Value) -> Value {
+    let r = web::router()
+        .with_state(db.clone())
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(url)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = r.status();
+    let bytes = to_bytes(r.into_body(), 1024 * 1024).await.unwrap();
+    assert!(
+        status.is_success(),
+        "{method} {url} {status} {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn upstream_ui_paths_have_handlers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("web.db")).unwrap();
+    let app = web::router()
+        .with_state(db)
+        .layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                let matched = req
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .cloned();
+                let mut response = next.run(req).await;
+                if let Some(route) = matched {
+                    response.extensions_mut().insert(route);
+                }
+                response
+            },
+        ));
+    let constants =
+        include_str!("../../web-frontend/src/main/v3/packages/ui/src/constants/EndPoints.ts");
+    let mut paths = std::collections::BTreeSet::new();
+    for line in constants.lines().filter(|l| l.starts_with("export const ")) {
+        if let Some((_, suffix)) = line.split_once("${LOCAL_API_PATH}") {
+            let path = format!("/api{}", suffix.split('`').next().unwrap());
+            if !paths.insert(path.clone()) {
+                continue;
+            }
+            let result = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri(&path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            // A missing route also returns 405 from the GET-only SPA fallback.
+            assert!(
+                result
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .is_some(),
+                "{path}"
+            );
+        }
+    }
+    assert!(paths.len() >= 69);
+}
+#[tokio::test]
+async fn settings_and_rule_lifecycle() {
+    use db::TraceStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.db");
+    let db = Db::open(path.clone()).unwrap();
+    send(
+        &db,
+        "POST",
+        "/api/v2/services",
+        json!({"serviceName":"shop"}),
+    )
+    .await;
+    assert_eq!(
+        get(&db, "/api/v2/services").await,
+        json!(["DEFAULT", "shop"])
+    );
+    send(
+        &db,
+        "DELETE",
+        "/api/v2/services/service?serviceName=shop",
+        json!(null),
+    )
+    .await;
+    send(
+        &db,
+        "POST",
+        "/api/user",
+        json!({"userId":"u","name":"tester"}),
+    )
+    .await;
+    send(
+        &db,
+        "POST",
+        "/api/userGroup",
+        json!({"id":"team","userId":"u"}),
+    )
+    .await;
+    send(
+        &db,
+        "PUT",
+        "/api/user",
+        json!({"userId":"u","name":"updated"}),
+    )
+    .await;
+    let dashboard = json!({"applicationName":"Orders","appMetricDefinitionList":[{"metricName":"latency","layout":{"x":0,"y":0,"w":4,"h":2}}]});
+    send(&db, "PATCH", "/api/otlp/metricDef/userDefined", dashboard).await;
+    drop(db);
+    let db = Db::open(path).unwrap();
+    assert_eq!(
+        get(&db, "/api/userGroup/member?userGroupId=team").await[0]["name"],
+        "updated"
+    );
+    send(&db, "DELETE", "/api/user", json!({"userId":"u"})).await;
+    assert_eq!(
+        get(&db, "/api/userGroup/member?userGroupId=team").await,
+        json!([])
+    );
+    assert_eq!(
+        get(
+            &db,
+            "/api/otlp/metricDef/userDefined?applicationName=Orders"
+        )
+        .await["appMetricDefinitionList"][0]["metricName"],
+        "latency"
+    );
+    db.write(|tx| {
+        tx.append_span(db::Span {
+            application: "Orders".into(),
+            name: "/checkout".into(),
+            trace_id: "a^1^1".into(),
+            span_id: "1".into(),
+            start_ns: db::now_ns() - 1000000000,
+            error: true,
+            payload: json!({"application_service_type":1800}),
+            ..Default::default()
+        })
+    })
+    .await
+    .unwrap();
+    let mut item = get(&db, "/api/alarm/template-presets").await[0]["rules"][0].clone();
+    item["filters"] = json!([{"key":"uri","op":"CONTAINS","value":"check"},{"key":"uri","op":"NEQ","value":"/quote"}]);
+    let mut template = send(
+        &db,
+        "POST",
+        "/api/alarm/template",
+        json!({"name":"Errors","items":[item]}),
+    )
+    .await;
+    let apply = format!(
+        "/api/alarm/template/{}/applications?applicationName=Orders&applicationType=GO",
+        template["id"]
+    );
+    let rules = send(&db, "POST", &apply, json!(null)).await;
+    let id = rules[0]["id"].as_i64().unwrap();
+    let rule = format!("/api/alarm/rule/{id}");
+    assert_eq!(get(&db, &format!("{rule}/state")).await["status"], "FIRING");
+    let channel = send(
+        &db,
+        "POST",
+        "/api/alarm/channel",
+        json!({"channelName":"local","methodType":"EMAIL","destination":"team"}),
+    )
+    .await;
+    let links = format!("/api/alarm/channel/rule/{id}");
+    send(
+        &db,
+        "POST",
+        &format!("{links}/{}", channel["id"]),
+        json!(null),
+    )
+    .await;
+    assert_eq!(get(&db, &links).await[0]["channelName"], "local");
+    template["items"][0]["conditions"]["threshold"] = json!(101);
+    send(
+        &db,
+        "PUT",
+        &format!("/api/alarm/template/{}", template["id"]),
+        template,
+    )
+    .await;
+    assert_eq!(get(&db, &format!("{rule}/state")).await["status"], "NORMAL");
+    send(&db, "PATCH", &rule, json!({"enabled":false})).await;
+    let events = get(&db, &format!("{rule}/history")).await;
+    assert_eq!(events[0]["eventType"], "RESOLVED");
+    assert_eq!(events[1]["eventType"], "FIRED");
+    send(&db, "DELETE", &apply, json!(null)).await;
+    assert_eq!(get(&db, "/api/alarm/rule").await, json!([]));
+    let legacy = send(
+        &db,
+        "POST",
+        "/api/application/alarmRule",
+        json!({"applicationId":"Orders","checkerName":"ERROR_RATE","threshold":10}),
+    )
+    .await;
+    let path = format!(
+        "/api/alarm/rule/{}/state",
+        legacy["ruleId"].as_str().unwrap()
+    );
+    assert_eq!(get(&db, &path).await["status"], "FIRING");
+}
+
+#[tokio::test]
+async fn metrics_statistics_filters_and_services() {
+    use db::{MetadataStore, MetricStore, TraceStore};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("metrics.db")).unwrap();
+    db.write(|tx|{
+        let session=json!(["shop","Orders","agent","100"]).to_string();
+        tx.register("shop",&session,"agent","",json!({"service_type":1800,"hostname":"local","agent_version":"1"}).to_string())?;
+        tx.append_metric(db::Metric{service:"shop".into(),time_ns:200000000,name:"agent.stat".into(),value:None,payload:json!({"application":"Orders","agent":"agent","point":{"cpu_load":{"jvm_cpu_load":0.25,"system_cpu_load":0.5}}})})?;
+        for (seq,failed) in [(1,false),(2,true)]{
+            tx.append_span(db::Span{service:"shop".into(),application:"Orders".into(),name:"/checkout".into(),session:Some(session.clone()),trace_id:format!("agent^100^{seq}"),span_id:seq.to_string(),start_ns:200000000+seq*1000000,duration_ns:3000000,error:failed,payload:json!({"application_service_type":1800,"annotation":[{"key":46,"value":{"field":{"IntValue":502}}}]}),..Default::default()})?;
+        }
+        Ok(())
+    }).await.unwrap();
+    let args = "applicationName=Orders&serviceTypeName=GO&from=100&to=400";
+    let read = |base: &str| format!("/api/{base}?{args}");
+    assert_eq!(get(&db, &read("agents")).await[0]["agentId"], "agent");
+    assert_eq!(
+        get(&db, &read("uriStat/summary")).await[0]["failureCount"],
+        1
+    );
+    assert_eq!(
+        get(&db, &read("errors/errorList")).await[0]["errorClassName"],
+        "HTTP 502"
+    );
+    assert_eq!(
+        get(&db, &read("errors/errorList/groupBy")).await[0]["count"],
+        1
+    );
+    db.write(|tx|tx.append_metric(db::Metric{service:"shop".into(),time_ns:200000000,name:"agent.uri".into(),value:None,
+        payload:json!({"application":"Orders","agent":"agent","point":{"bucketVersion":0,"stat":{
+            "uri":"/checkout","total_histogram":{"histogram":[2,1,0,0,1,0,0,0],"total":1500,"max":1200},
+            "failed_histogram":{"histogram":[1,0,0,0,0,0,0,0]}
+        }}})})).await.unwrap();
+    let summary = get(&db, &read("uriStat/summary")).await;
+    assert_eq!(summary[0]["totalCount"], 4);
+    assert_eq!(summary[0]["avgTimeMs"], 375.);
+    assert_eq!(summary[0]["apdex"], 0.875);
+    let chart = get(
+        &db,
+        &format!("/api/inspector/agentStat/chart?{args}&agentId=agent&metricDefinitionId=cpu"),
+    )
+    .await;
+    assert_eq!(chart["metricValues"][0]["valueList"][0], 25.0);
+    let host=get(&db,"/api/systemMetric/hostGroup/host/collectedMetricData?from=100&to=400&hostGroupName=shop&hostName=local&metricDefinitionId=System%20CPU").await;
+    assert_eq!(
+        host["metricValueGroups"][0]["metricValues"][0]["values"][0],
+        50.0
+    );
+    let filtered = get(
+        &db,
+        &format!("/api/servermap/filterServerMap?{args}&filter=%5B%7B%22ie%22%3Atrue%7D%5D"),
+    )
+    .await;
+    assert_eq!(
+        filtered["applicationMapData"]["nodeDataArray"][0]["totalCount"],
+        1
+    );
+    let linked=get(&db,"/api/transaction/trace/link?traceId=agent%5E100%5E1&spanId=1&linkTraceId=agent%5E100%5E2&linkSpanId=2").await;
+    assert_eq!(linked["callStack"].as_array().unwrap().len(), 2);
+    assert_eq!(linked["spanId"], 2);
+    let scatter = &filtered["applicationScatterData"]["Orders^GO"]["scatter"];
+    let dot = &scatter["dotList"][0];
+    let meta = &scatter["metadata"][dot[2].to_string()];
+    // TransactionListByFilterMapFetcher reconstructs this ID before posting it.
+    assert_eq!(
+        format!("{}^{}^{}", meta[1].as_str().unwrap(), meta[2], dot[3]),
+        "agent^100^2"
+    );
+    let wrong_type = get(
+        &db,
+        &format!("/api/servermap/filterServerMap?{args}&filter=%5B%7B%22st%22%3A%22NODE%22%7D%5D"),
+    )
+    .await;
+    assert_eq!(wrong_type["applicationMapData"]["nodeDataArray"], json!([]));
+    let map = web::router()
+        .with_state(db.clone())
+        .oneshot(
+            Request::get("/api/servermap/serviceMap?from=100&to=400")
+                .header("pServiceName", "shop")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&to_bytes(map.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(
+        value["applicationMapData"]["nodeDataArray"][0]["key"],
+        "shop^Orders^GO"
+    );
+    let data = json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"Orders"}}]},"scopeMetrics":[{"scope":{"name":"test"},"metrics":[{"name":"latency","unit":"ms","gauge":{"dataPoints":[{"timeUnixNano":"200000000","asDouble":30.0},{"timeUnixNano":"220000000","asDouble":10.0}]}}]}]}]});
+    assert_eq!(post(&db, "/v1/metrics", data).await, StatusCode::OK);
+    let property = get(&db, "/api/otlp/metricDef/property?applicationName=Orders").await;
+    assert_eq!(
+        property["metricGroupList"][0]["metricList"][0]["metricName"],
+        "latency"
+    );
+    let result=send(&db,"POST","/api/otlp/metricData",json!({"from":100,"to":400,"applicationName":"Orders","metricGroupName":"test","metricName":"latency","aggregationFunction":"AVG"})).await;
+    assert_eq!(result["metricValues"][0]["values"][0], 20.0);
+    let query=get(&db,"/api/otlp/metricData?applicationName=Orders&from=100&to=400&metricGroupName=test&metricName=latency&fieldNameList=value&fieldNameList=other").await;
+    assert_eq!(result, query);
+}
+
+#[tokio::test]
+async fn protect_management_and_bind_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("test.db")).unwrap();
+    let api = web::router().with_state(db.clone());
+    for req in [
+        Request::delete("/api/admin/agents?applicationName=shop&agentId=a&serviceTypeName=GO&password=redact-me").header("origin","http://elsewhere"),
+        Request::delete("/api/admin/applications?applicationName=shop&serviceTypeName=GO"),
+        Request::post("/api/user").header("origin","null"),
+    ]{
+        let response=api.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(),StatusCode::FORBIDDEN);
+        let bytes=to_bytes(response.into_body(),4096).await.unwrap();
+        let error:Value=serde_json::from_slice(&bytes).unwrap();
+        assert!(error["parameters"].get("password").is_none());
+        assert!(!String::from_utf8_lossy(&bytes).contains("redact-me"));
+    }
+    for (ty, query, args, expected) in [
+        (
+            "sql",
+            "SELECT '?', ?, /* ? */ ?, ?",
+            "a,,b, c",
+            "SELECT '?', 'a,b', /* ? */ 'c', ?",
+        ),
+        ("mongoJson", r#"{"id":"?"}"#, "123", r#"{"id":123}"#),
+    ] {
+        let mut body = String::new();
+        for (key, value) in [("type", ty), ("metaData", query), ("bind", args)] {
+            body.push_str(&format!(
+                "--test\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"
+            ));
+        }
+        body.push_str("--test--\r\n");
+        let response = api
+            .clone()
+            .oneshot(
+                Request::post("/api/bind")
+                    .header("content-type", "multipart/form-data; boundary=test")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let data: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(data["bindedQuery"], expected);
+    }
+}
+
+#[tokio::test]
+async fn idle_agent_registration_ping_and_commands() {
+    use profiler_command_service_client::ProfilerCommandServiceClient;
+    use profiler_command_service_server::ProfilerCommandServiceServer;
+    fn agent<T>(msg: T) -> tonic::Request<T> {
+        let mut req = tonic::Request::new(msg);
+        for (k, v) in [
+            ("applicationname", "App"),
+            ("agentid", "agent"),
+            ("servicename", "shop"),
+            ("supportcommandcode", "730;740;750"),
+        ] {
+            req.metadata_mut().insert(k, v.parse().unwrap());
+        }
+        req
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("agent.db")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(AgentServer::new(db.clone()))
+            .add_service(ProfilerCommandServiceServer::new(db.clone()))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let mut client = agent_client::AgentClient::connect(url.clone())
+        .await
+        .unwrap();
+    client
+        .request_agent_info(agent(PAgentInfo {
+            service_type: 1001,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&db, "/api/applications").await[0]["serviceType"],
+        "JAVA"
+    );
+    let mut pings = client
+        .ping_session(agent(tokio_stream::iter([PPing::default()])))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(pings.message().await.unwrap().is_some());
+    let mut cmd = ProfilerCommandServiceClient::connect(url).await.unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel::<PCmdMessage>(1);
+    let mut stream = cmd
+        .handle_command_v2(agent(tokio_stream::wrappers::ReceiverStream::new(rx)))
+        .await
+        .unwrap()
+        .into_inner();
+    db.commands.counts("App", Some("other"));
+    db.commands.counts("App", Some("shop"));
+    let run = async {
+        let count = stream.message().await.unwrap().unwrap();
+        assert!(matches!(
+            count.command,
+            Some(p_cmd_request::Command::CommandActiveThreadCount(_))
+        ));
+        cmd.command_stream_active_thread_count(agent(tokio_stream::iter([
+            PCmdActiveThreadCountRes {
+                active_thread_count: vec![3, 2, 1, 0],
+                ..Default::default()
+            },
+        ])))
+        .await
+        .unwrap();
+        assert_eq!(
+            db.commands.counts("App", Some("shop"))["agent"]["status"],
+            json!([3, 2, 1, 0])
+        );
+        assert_eq!(db.commands.counts("App", Some("other")), json!({}));
+        let answer = async {
+            let request = stream.message().await.unwrap().unwrap();
+            assert!(matches!(
+                request.command,
+                Some(p_cmd_request::Command::CommandActiveThreadDump(_))
+            ));
+            cmd.command_active_thread_dump(agent(PCmdActiveThreadDumpRes {
+                common_response: Some(PCmdResponse {
+                    response_id: request.request_id,
+                    ..Default::default()
+                }),
+                version: "JAVA_21".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            get(
+                &db,
+                "/api/agent/activeThreadDump?applicationName=App&agentId=agent"
+            ),
+            answer
+        );
+        assert_eq!(result["message"]["version"], "JAVA_21");
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    server.abort();
+}

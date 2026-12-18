@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
             .into(),
     )?;
     let cleanup = db.clone();
+    tokio::spawn(web::monitor(db.clone()));
     tokio::spawn(async move {
         loop {
             if let Err(e) = cleanup.expire(days).await {

@@ -78,13 +78,28 @@ async fn api_errors(
 ) -> axum::response::Response {
     let uri = req.uri().clone();
     let method = req.method().to_string();
-    let mut result = next.run(req).await;
+    let cross_site = req.headers().get(header::ORIGIN).is_some_and(|origin| {
+        let origin = origin.to_str().unwrap_or_default();
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default();
+        origin != format!("http://{host}") && origin != format!("https://{host}")
+    });
+    let mut result = if cross_site && uri.path().starts_with("/api") {
+        StatusCode::FORBIDDEN.into_response()
+    } else {
+        next.run(req).await
+    };
     let status = result.status();
     if uri.path().starts_with("/api") && (status.is_client_error() || status.is_server_error()) {
         let mut parameters = std::collections::BTreeMap::<String, Vec<String>>::new();
         if let Ok(Query(pairs)) = Query::<Vec<(String, String)>>::try_from_uri(&uri) {
             for (key, value) in pairs {
-                parameters.entry(key).or_default().push(value);
+                if key != "password" {
+                    parameters.entry(key).or_default().push(value);
+                }
             }
         }
         let title = status.canonical_reason().unwrap_or("Error");
@@ -137,3 +152,4 @@ pub fn router() -> Router<Db> {
         )
         .layer(axum::middleware::from_fn(api_errors))
 }
+pub use pinpoint::monitor;

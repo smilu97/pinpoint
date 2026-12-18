@@ -18,7 +18,13 @@ Open [OrdersGo](http://127.0.0.1:8080/serverMap/OrdersGo@GO) to see the gateway 
 | 18105 | Shipping | TypeScript with Pinpoint Node 2.0 |
 | 18106 | Payment | Kotlin on Tomcat with Pinpoint Java 4.0.1 |
 
-Only the gateway receives generated requests. Orders calls the four backends over loopback HTTP. Each application runs in its own process. The driver validates HTTP responses. All spans and runtime metrics come from the agents.
+Only the gateway receives generated requests. Orders calls the four backends over loopback HTTP. Each application runs in its own process. The driver validates HTTP responses. The agents produce all spans and runtime stats. The driver also measures gateway HTTP round trips and posts an OTLP gauge named `gateway.roundtrip` with route and status labels. It initializes an empty GatewayJS dashboard once per scope, preserving subsequent edits.
+
+- [Inspector](http://127.0.0.1:8080/inspector/Inventory@JAVA) shows JVM statistics and live commands.
+- [URL Statistic](http://127.0.0.1:8080/urlStatistic/OrdersGo@GO) separates checkout and quote traffic.
+- [Error Analysis](http://127.0.0.1:8080/errorAnalysis/OrdersGo@GO) shows the failed requests.
+- [OpenTelemetry Metric](http://127.0.0.1:8080/openTelemetryMetric/GatewayJS@NODE) shows the measured latency series.
+- [Infrastructure](http://127.0.0.1:8080/systemMetric) lists service groups. Select demo-inventory for JVM host statistics.
 
 ```sh
 curl -X POST 'http://127.0.0.1:18101/checkout?qty=2'

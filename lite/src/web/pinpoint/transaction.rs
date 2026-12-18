@@ -12,11 +12,17 @@ pub fn routes() -> Router<Db> {
         .route("/api/transaction/traceViewerData", get(detail))
         .route("/api/traceViewerData", get(detail))
         .route("/api/transaction/traceServerMap", get(trace_map))
+        .route("/api/transaction/traceServerMap/link", get(trace_map))
+        .route("/api/transaction/traceViewerData/link", get(detail))
+        .route("/api/transaction/trace/link", get(detail))
+        .route("/api/transaction/traceCallTree", get(detail))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Trace {
+    link_trace_id: Option<String>,
+    link_span_id: Option<String>,
     trace_id: String,
     span_id: Option<String>,
     agent_id: Option<String>,
@@ -39,7 +45,7 @@ struct Drag {
     limit: Option<usize>,
 }
 
-const FIELDS:&str="SELECT trace_id,span_id,name,application,start_ns/1000000,duration_ns/1000000,error,
+const FIELDS: &str = "SELECT trace_id,span_id,name,application,start_ns/1000000,duration_ns/1000000,error,
     json_extract(session,'$[2]'),json_extract(payload,'$.accept_event.end_point'),
     json_extract(payload,'$.accept_event.remote_addr'),coalesce(json_extract(payload,'$.application_service_type'),0),accepted_ms FROM web_spans ";
 fn entry(r: &Row) -> rusqlite::Result<Value> {
@@ -69,9 +75,11 @@ async fn drag(
         .map_err(unavailable)
 }
 fn drag_rows(c: &Connection, d: &Drag, from: i64, to: i64, limit: usize) -> anyhow::Result<Value> {
-    let mut stmt=c.prepare(&format!("{FIELDS} WHERE application=?1 AND accepted_ms BETWEEN ?2 AND ?3
+    let mut stmt = c.prepare(&format!(
+        "{FIELDS} WHERE application=?1 AND accepted_ms BETWEEN ?2 AND ?3
             AND duration_ns/1000000 BETWEEN ?4 AND ?5 AND (?6 IS NULL OR json_extract(session,'$[2]')=?6)
-            AND (?7 IS NULL OR error!=?7) AND (?8 IS NULL OR service=?8) ORDER BY accepted_ms DESC"))?;
+            AND (?7 IS NULL OR error!=?7) AND (?8 IS NULL OR service=?8) ORDER BY accepted_ms DESC"
+    ))?;
     let rows = stmt.query_map(
         params![
             d.application,
@@ -135,7 +143,12 @@ async fn metadata_form(State(db): State<Db>, Form(f): Form<BTreeMap<String, Stri
             break;
         };
         let number = |s: &String| s.parse::<i64>().map_err(|_| StatusCode::BAD_REQUEST);
-        hints.push((id.clone(), number(t)?, number(ms)?));
+        // Filtered scatter always composes a Pinpoint ID, even for a raw OTLP trace.
+        let id = id
+            .strip_prefix("^0^")
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or(id);
+        hints.push((id.to_owned(), number(t)?, number(ms)?));
     }
     db.read(move |c| {
         let mut rows = vec![];
@@ -158,7 +171,13 @@ async fn metadata_form(State(db): State<Db>, Form(f): Form<BTreeMap<String, Stri
 }
 async fn trace_map(State(db): State<Db>, Query(q): Query<Trace>) -> Api {
     db.read(move |c| {
-        let rows = lookup(c, &q.trace_id, None)?;
+        let mut rows = lookup(c, &q.trace_id, None)?;
+        let mut ids = vec![&q.trace_id];
+        if let Some(link) = q.link_trace_id.as_ref().filter(|id| *id != &q.trace_id) {
+            ids.push(link);
+            rows.extend(lookup(c, link, None)?);
+            rows.sort_by_key(|v| v["startTime"].as_i64());
+        }
         let Some(first) = rows.first() else {
             return Ok(None);
         };
@@ -174,7 +193,8 @@ async fn trace_map(State(db): State<Db>, Query(q): Query<Trace>) -> Api {
             first["serviceType"].as_str().unwrap()
         );
         let search = Search {
-            trace: Some(q.trace_id.clone()),
+            traces: Some(json!(ids).to_string()),
+            trace_view: true,
             bidirectional: Some(true),
             callee_range: Some(255),
             ..Default::default()
@@ -371,30 +391,52 @@ fn tree(spans: &[Value], q: &Trace) -> Value {
 }
 fn flame(spans: &[Value]) -> Value {
     let mut threads = BTreeMap::new();
-    let events:Vec<_>=frames(spans).iter().enumerate().map(|(i,f)|{
-        let next=threads.len();
-        let thread=*threads.entry(f.span["id"].as_str()).or_insert(next);
-        let app=f.span["application"].as_str().unwrap_or("");
-        json!({"cat":"Trace","tid":thread,"pid":"","id":"","ph":"X","s":"p",
+    let events: Vec<_> = frames(spans)
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let next = threads.len();
+            let thread = *threads.entry(f.span["id"].as_str()).or_insert(next);
+            let app = f.span["application"].as_str().unwrap_or("");
+            json!({"cat":"Trace","tid":thread,"pid":"","id":"","ph":"X","s":"p",
             "name":format!("[{app}] {}",f.title),"cname":if f.error{"terrible"}else{""},
             "ts":f.start.saturating_mul(1000),"dur":f.end.saturating_sub(f.start).saturating_mul(1000),
             "args":{"id":(i+1).to_string(),"parentId":f.parent.map_or_else(||"null".to_owned(),|p|(p+1).to_string()),"API Type":"","Application Name":app}})
-    }).collect();
+        })
+        .collect();
     json!({"traceEvents":events})
 }
 async fn detail(
     State(db): State<Db>,
     OriginalUri(uri): OriginalUri,
-    Query(q): Query<Trace>,
+    Query(mut q): Query<Trace>,
 ) -> Api {
     if q.trace_id.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
     let result = db
         .read(move |c| {
-            let data = query::trace(c, q.trace_id.clone())?;
+            let mut data = query::trace(c, q.trace_id.clone())?;
+            if let (Some(link), Some(focus)) = (&q.link_trace_id, &q.link_span_id) {
+                if link != &q.trace_id {
+                    let downstream = query::trace(c, link.clone())?;
+                    let parent = q.span_id.clone();
+                    for mut s in downstream["spans"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                    {
+                        if s["parent"].is_null() {
+                            s["parent"] = json!(parent);
+                        }
+                        data["spans"].as_array_mut().unwrap().push(s);
+                    }
+                    q.span_id = Some(focus.clone());
+                }
+            }
             Ok(data["spans"].as_array().filter(|s| !s.is_empty()).map(|s| {
-                if uri.path().ends_with("/traceViewerData") {
+                if uri.path().contains("/traceViewerData") {
                     flame(s)
                 } else {
                     tree(s, &q)

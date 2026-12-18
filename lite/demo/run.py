@@ -53,6 +53,58 @@ def node(service, app, script):
           PINPOINT_COLLECTOR_IP="127.0.0.1")
 
 
+def setup_dashboard(service=""):
+    # Only seed a fresh demo. Never replace an edited or intentionally cleared layout.
+    marker = runtime / ("dashboard-initialized" + service)
+    headers = {"pServiceName": service} if service else {}
+    if marker.exists():
+        return
+    endpoint = "/api/otlp/metricDef/userDefined"
+    client = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+    try:
+        client.request("GET", endpoint + "?applicationName=GatewayJS", headers=headers)
+        current = json.loads(client.getresponse().read())
+        if not current["appMetricDefinitionList"]:
+            widget = {
+                "title": "Gateway round trip", "applicationName": "GatewayJS",
+                "metricGroupName": "checkout", "metricName": "gateway.roundtrip",
+                "primaryForFieldAndTagRelation": "field", "fieldNameList": ["value"],
+                "tagGroupList": [], "samplingInterval": 10, "unit": "ms",
+                "chartType": "line", "aggregationFunction": "AVG", "stack": False,
+                "layout": {"x": 0, "y": 0, "w": 6, "h": 4},
+            }
+            current["appMetricDefinitionList"].append(widget)
+            client.request("PATCH", endpoint, json.dumps(current), {**headers, "Content-Type": "application/json"})
+            if json.loads(client.getresponse().read()).get("result") != "SUCCESS":
+                raise RuntimeError("Failed to initialize the demo dashboard")
+        marker.touch()
+    finally:
+        client.close()
+
+
+def report_latency(path, status, elapsed):
+    """Measure round-trip latency outside the gateway using OTLP/HTTP."""
+    def attr(key, value):
+        return {"key": key, "value": {"stringValue": value}}
+
+    point = {"timeUnixNano": str(time.time_ns()), "asDouble": elapsed,
+             "attributes": [attr("route", path), attr("status", str(status))]}
+    metric = {"name": "gateway.roundtrip", "unit": "ms", "gauge": {"dataPoints": [point]}}
+    resource = {"attributes": [attr("service.name", "GatewayJS"),
+                               attr("pinpoint.serviceName", "demo-gateway")]}
+    body = {"resourceMetrics": [{"resource": resource, "scopeMetrics": [
+        {"scope": {"name": "checkout"}, "metrics": [metric]}]}]}
+    client = http.client.HTTPConnection("127.0.0.1", 4318, timeout=2)
+    try:
+        client.request("POST", "/v1/metrics", json.dumps(body), {"Content-Type": "application/json"})
+        response = client.getresponse()
+        response.read()
+        if response.status != 200:
+            print(f"OTLP export failed {response.status}", flush=True)
+    finally:
+        client.close()
+
+
 def traffic():
     sequence = 0
     while True:
@@ -63,9 +115,12 @@ def traffic():
         quantity = random.randint(1, 5)
         conn = http.client.HTTPConnection("127.0.0.1", 18101, timeout=6)
         try:
+            began = time.perf_counter_ns()
             conn.request("POST", f"{path}?qty={quantity}&decline={str(decline).lower()}")
             response = conn.getresponse()
             order = json.loads(response.read())
+            elapsed = (time.perf_counter_ns() - began) / 1_000_000
+            report_latency(path, response.status, elapsed)
             expected = 502 if decline else 200
             if response.status != expected or order["quantity"] != quantity:
                 raise RuntimeError(f"Unexpected order response: {response.status} {order}")
@@ -86,6 +141,8 @@ try:
           PINPOINT_DB=".runtime/demo.db", PINPOINT_DAYS="1", PINPOINT_BIND="127.0.0.1")
     for port in (8080, 9991, 9992, 9993):
         wait_for(port)
+    setup_dashboard()
+    setup_dashboard("demo-gateway")
     jvm("inventory", "Inventory")
     jvm("payment", "PaymentKt")
     start("pricing", ".runtime/py/bin/pinpoint-run", "--app-name", "PricingPython",
