@@ -15,7 +15,9 @@ cargo build --locked --release --manifest-path lite/Cargo.toml
 ./lite/target/release/pinpoint-lite
 ```
 
-Only the resulting executable and a writable local data directory are needed at runtime. Open http://127.0.0.1:8080 and click Search after sending data.
+Only the resulting executable and a writable local data directory are needed at runtime. Open http://127.0.0.1:8080. Lists refresh every three seconds while Live is checked.
+
+For a local checkout workflow with six instrumented services and automatic HTTP traffic, follow the [demo guide](demo/README.md). The demo starts its own Lite process.
 
 | Environment | Default | Purpose |
 | --- | --- | --- |

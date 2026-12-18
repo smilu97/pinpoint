@@ -119,30 +119,59 @@ function CallTree({ spans: source }) {
   );
 }
 
+function metricValue(row) {
+  if (row.value != null) return row.value;
+  const point = row.data?.point;
+  if (row.name !== "agent.stat")
+    return point?.count == null ? "—" : point.count + " samples";
+  const cpu = point.cpu_load?.jvm_cpu_load;
+  const heap = point.gc?.jvm_memory_heap_used;
+  const avg = point.response_time?.avg;
+  const fields = [];
+  if (cpu >= 0) fields.push("CPU " + (cpu * 100).toFixed(2) + "%");
+  if (heap >= 0) fields.push("Heap " + (heap / 1048576).toFixed(1) + " MiB");
+  if (avg >= 0) fields.push("Avg " + avg + " ms");
+  return fields.join(" · ") || "—";
+}
+
 function App() {
   const [tab, setTab] = React.useState("traces");
   const [url, setUrl] = React.useState("/api/traces");
   const [rows, setRows] = React.useState([]);
   const [detail, setDetail] = React.useState(null);
   const [error, setError] = React.useState("");
+  const [live, setLive] = React.useState(true);
   const [revision, refresh] = React.useReducer((n) => n + 1, 0);
   React.useEffect(() => {
     const controller = new AbortController();
     setError("");
     setRows([]);
     setDetail(null);
-    fetch(url, { signal: controller.signal })
-      .then(async (r) => {
-        if (!r.ok) throw Error("Request failed (" + r.status + ")");
-        const data = await r.json();
-        if (url.startsWith("/api/traces/")) setDetail(data);
+    let timer;
+    const isDetail = url.startsWith("/api/traces/");
+    async function load() {
+      try {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok)
+          throw Error("Request failed (" + response.status + ")");
+        const data = await response.json();
+        if (controller.signal.aborted) return;
+        setError("");
+        if (isDetail) setDetail(data);
         else setRows(data);
-      })
-      .catch((e) => {
+      } catch (e) {
         if (!controller.signal.aborted) setError(e.message);
-      });
-    return () => controller.abort();
-  }, [url, revision]);
+      } finally {
+        if (live && !isDetail && !controller.signal.aborted)
+          timer = setTimeout(load, 3000);
+      }
+    }
+    load();
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [url, revision, live]);
   const [list, setList] = React.useState("/api/traces");
   function browse(path) {
     setList(path);
@@ -160,6 +189,7 @@ function App() {
             key={t}
             aria-current={t === tab}
             onClick={() => {
+              setRows([]);
               setTab(t);
               browse("/api/" + t);
             }}
@@ -212,6 +242,14 @@ function App() {
             </select>
           )}
           <button>Search</button>
+          <label>
+            <input
+              type="checkbox"
+              checked={live}
+              onChange={(e) => setLive(e.target.checked)}
+            />{" "}
+            Live · 3s
+          </label>
         </form>
         {error && (
           <p role="alert">
@@ -223,6 +261,7 @@ function App() {
             <tr>
               <th>Time</th>
               <th>Service</th>
+              {tab === "traces" && <th>Spans</th>}
               <th>
                 {tab === "traces"
                   ? "Operation"
@@ -240,10 +279,11 @@ function App() {
             </tr>
           </thead>
           <tbody>
-            {rows.map((r, i) => (
-              <tr key={i}>
+            {rows.map((r) => (
+              <tr key={tab === "traces" ? r.trace : r.id}>
                 <td>{new Date(r.start).toLocaleString()}</td>
                 <td>{r.service}</td>
+                {tab === "traces" && <td>{r.count}</td>}
                 <td>
                   {tab === "traces" ? (
                     <button
@@ -252,7 +292,11 @@ function App() {
                         setUrl("/api/traces/" + encodeURIComponent(r.trace))
                       }
                     >
-                      {r.error ? "● " : ""}
+                      {r.error ? (
+                        <span style={{ color: "#be3030" }}>Error · </span>
+                      ) : (
+                        ""
+                      )}
                       {r.name || r.trace}
                     </button>
                   ) : (
@@ -275,7 +319,9 @@ function App() {
                 <td>
                   {tab === "traces"
                     ? r.duration.toFixed(2) + " ms"
-                    : (r.value ?? "—")}
+                    : tab === "metrics"
+                      ? metricValue(r)
+                      : r.value}
                 </td>
               </tr>
             ))}

@@ -42,7 +42,7 @@ pub fn traces(c: &Connection, f: Filter, from: i64, to: i64) -> anyhow::Result<V
 pub fn metrics(c: &Connection, f: Filter, from: i64, to: i64) -> anyhow::Result<Vec<Value>> {
     records(
         c,
-        "SELECT json_object('start',time_ns/1e6,'service',service,
+        "SELECT json_object('id',rowid,'start',time_ns/1e6,'service',service,
         'name',name,'value',value,'data',json(payload)) FROM metrics
         WHERE time_ns>=?1 AND time_ns<?2 AND (?3 IS NULL OR service=?3)
         AND (?4 IS NULL OR instr(name,?4)>0) AND (?5 IS NULL OR name=?5)
@@ -53,7 +53,7 @@ pub fn metrics(c: &Connection, f: Filter, from: i64, to: i64) -> anyhow::Result<
 pub fn logs(conn: &Connection, f: &Filter, from: i64, to: i64) -> anyhow::Result<Vec<Value>> {
     records(
         conn,
-        "SELECT json_object('start',time_ns/1e6,'service',service,'trace',trace_id,'span',span_id,
+        "SELECT json_object('id',rowid,'start',time_ns/1e6,'service',service,'trace',trace_id,'span',span_id,
         'name',body,'value',severity,'data',json(payload)) FROM logs
         WHERE time_ns>=?1 AND time_ns<?2 AND (?3 IS NULL OR service=?3)
         AND (?4 IS NULL OR instr(body,?4)>0) AND severity>=?5 AND (?6 IS NULL OR trace_id=?6)
