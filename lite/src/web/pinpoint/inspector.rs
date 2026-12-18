@@ -8,6 +8,14 @@ static DEFS: LazyLock<Value> = LazyLock::new(|| {
 
 pub fn routes() -> Router<Db> {
     Router::new()
+        .route("/api/getAgentInfo", get(agents))
+        .route("/api/getAgentEvent", get(agents))
+        .route("/api/getAgentStatus", get(agents))
+        .route("/api/agentNames/overview", get(agents))
+        .route("/api/getApplicationHostInfo", get(agents))
+        .route("/api/insertAgentCount", get(counts))
+        .route("/api/selectAgentCount", get(counts))
+        .route("/api/selectLatestAgentCount", get(counts))
         .route("/api/agents", get(agents))
         .route("/api/agents/overview", get(agents))
         .route("/api/agents/statistics", get(agents))
@@ -83,9 +91,24 @@ pub(super) fn registry(
             "ip":a["ip"],"pid":a["pid"],"ports":a["ports"],"hostName":a["hostname"],"vmVersion":a["vm_version"],
             "hasInspector":true,"container":a["container"].as_bool().unwrap_or(false),"linkList":[],
             "state":state,"currentState":state,"currentStateTimestamp":last,"lastState":state,"lastStateUpdateTimestamp":last});
+        if v["agentName"] == "" {
+            v["agentName"] = v["agentId"].clone();
+        }
         v["status"] = json!({"agentId":id,"eventTimestamp":last,"state":state});
         v["jvmInfo"] = json!({"jvmVersion":a["vm_version"],"gcTypeName":a["jvm_info"]["gc_type"].to_string(),"version":a["jvm_info"]["version"]});
         v["serverMetaData"] = json!({"serverInfo":meta["server_info"],"serviceInfos":services,"vmArgs":meta["vm_arg"].as_array().cloned().unwrap_or_default()});
+        if meta.is_null() {
+            v["serverMetaData"] = Value::Null;
+        }
+        if a["jvm_info"].is_null() {
+            v["jvmInfo"] = Value::Null;
+        } else {
+            v["jvmInfo"]["jvmVersion"] = a["jvm_info"]["vm_version"].clone();
+            v["jvmInfo"]["rawVersion"] = a["jvm_info"]["version"].clone();
+            if a["jvm_info"]["gc_type"] == 0 {
+                v["jvmInfo"]["gcTypeName"] = json!("UNKNOWN");
+            }
+        }
         result.push(v);
     }
     Ok(result)
@@ -98,8 +121,29 @@ async fn agents(
 ) -> Api {
     let service = service_header(&headers)?;
     let path = uri.path();
-    if path.starts_with("/api/get") && param(&q, "agentId").is_none() {
+    if (path.starts_with("/api/getAgent") || path.ends_with("DetailedAgentInfo"))
+        && param(&q, "agentId").is_none()
+    {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    if path.ends_with("/getAgentEvent") {
+        let t = param(&q, "eventTimestamp")
+            .and_then(timestamp)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let code = param(&q, "eventTypeCode")
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        return db
+            .read(move |c| {
+                Ok(history(c, &q, service.as_deref(), t, t, true)?
+                    .as_array()
+                    .and_then(|v| v.iter().find(|e| e["eventTypeCode"] == code))
+                    .cloned())
+            })
+            .await
+            .map_err(unavailable)?
+            .map(Json)
+            .ok_or(StatusCode::NOT_FOUND);
     }
     let range = if path.ends_with("Events") || path.ends_with("Timeline") {
         Some(period(&q)?)
@@ -114,11 +158,139 @@ async fn agents(
             .map(Json)
             .map_err(unavailable);
     }
+    let lookup = if path.ends_with("/getApplicationHostInfo") {
+        Params::new()
+    } else {
+        q.clone()
+    };
     let mut list = db
-        .read(move |c| registry(c, &q, service.as_deref()))
+        .read(move |c| registry(c, &lookup, service.as_deref()))
         .await
         .map_err(unavailable)?;
+    if path.ends_with("/getAgentStatus") {
+        return list
+            .first()
+            .map(|v| Json(v["status"].clone()))
+            .ok_or(StatusCode::NOT_FOUND);
+    }
+    if path.ends_with("/getApplicationHostInfo") {
+        let mut groups = BTreeMap::<String, BTreeMap<String, Value>>::new();
+        let hours = match param(&q, "durationHours") {
+            Some(h) => h.parse::<u32>().map_err(|_| StatusCode::BAD_REQUEST)? as i64,
+            None => {
+                24 * param(&q, "durationDays")
+                    .unwrap_or("1")
+                    .parse::<u32>()
+                    .map_err(|_| StatusCode::BAD_REQUEST)? as i64
+            }
+        };
+        let cutoff = now() - hours * 3600000;
+        for a in list {
+            if a["lastStateUpdateTimestamp"].as_i64().unwrap_or(0) < cutoff
+                || param(&q, "isContainer").is_some_and(|s| a["container"] != (s == "true"))
+            {
+                continue;
+            }
+            let mut row = json!({});
+            for key in ["agentId", "agentName", "hostName", "ip", "serviceType"] {
+                row[key] = a[key].clone();
+            }
+            groups
+                .entry(a["applicationName"].as_str().unwrap().into())
+                .or_default()
+                .entry(a["agentId"].as_str().unwrap().into())
+                .or_insert(row);
+        }
+        let total = groups.len();
+        let offset = param(&q, "offset")
+            .unwrap_or("1")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let limit = param(&q, "limit")
+            .unwrap_or("100")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let apps: Vec<_> = groups
+            .into_iter()
+            .skip(offset - 1)
+            .take(limit)
+            .map(|(k, v)| json!({"applicationName":k,"agents":v.into_values().collect::<Vec<_>>()}))
+            .collect();
+        return Ok(Json(
+            json!({"startIndex":offset,"endIndex":offset.saturating_add(apps.len())-1,"totalApplications":total,"applications":apps}),
+        ));
+    }
+    if path.ends_with("/overview") || path.ends_with("/statistics") {
+        let stats = path.ends_with("/statistics");
+        for row in &mut list {
+            row.as_object_mut()
+                .unwrap()
+                .retain(|k, _| match k.as_str() {
+                    "lastState"
+                    | "currentState"
+                    | "serviceTypeName"
+                    | "agentStartTime"
+                    | "state"
+                    | "currentStateTimestamp"
+                    | "initialStartTimestamp"
+                    | "lastStateUpdateTimestamp" => false,
+                    "jvmInfo" | "serverMetaData" => stats,
+                    "hasInspector" | "linkList" => !stats,
+                    _ => true,
+                });
+        }
+        if stats || path.ends_with("/agents/overview") {
+            return Ok(Json(json!(list)));
+        }
+    }
+    if path.contains("/agentNames/") {
+        let mut grouped = BTreeMap::new();
+        for row in list {
+            let key = if row["agentName"] == "" {
+                &row["agentId"]
+            } else {
+                &row["agentName"]
+            };
+            let group = grouped.entry(key.to_string()).or_insert_with(|| {
+                let mut group = row.clone();
+                group["agentIds"] = json!([]);
+                group
+            });
+            let ids = group["agentIds"].as_array_mut().unwrap();
+            if !ids.contains(&row["agentId"]) {
+                ids.push(row["agentId"].clone());
+            }
+        }
+        return Ok(Json(json!(grouped.into_values().collect::<Vec<_>>())));
+    }
     if path.ends_with("AgentInfo") {
+        for row in &mut list {
+            row.as_object_mut().unwrap().retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "serviceName"
+                        | "applicationName"
+                        | "agentId"
+                        | "agentName"
+                        | "startTimestamp"
+                        | "hostName"
+                        | "ip"
+                        | "ports"
+                        | "serviceType"
+                        | "pid"
+                        | "vmVersion"
+                        | "agentVersion"
+                        | "container"
+                        | "serviceTypeCode"
+                        | "status"
+                ) || path.ends_with("DetailedAgentInfo")
+                    && matches!(k.as_str(), "serverMetaData" | "jvmInfo")
+            });
+        }
         return list
             .into_iter()
             .next()
@@ -126,7 +298,24 @@ async fn agents(
             .ok_or(StatusCode::NOT_FOUND);
     }
     for row in &mut list {
-        row.as_object_mut().unwrap().remove("serverMetaData");
+        if path == "/api/agents" {
+            row.as_object_mut().unwrap().retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "agentId"
+                        | "agentStartTime"
+                        | "agentName"
+                        | "state"
+                        | "lastState"
+                        | "lastStateUpdateTimestamp"
+                        | "applicationName"
+                        | "serviceTypeCode"
+                        | "serviceTypeName"
+                )
+            });
+        } else {
+            row.as_object_mut().unwrap().remove("serverMetaData");
+        }
     }
     Ok(Json(json!(list)))
 }
@@ -154,10 +343,17 @@ fn history(
     ])?;
     let mut events = vec![];
     let mut segments = vec![];
-    let mut marks = BTreeMap::<i64, usize>::new();
+    let mut marks = BTreeMap::<i64, BTreeMap<(i64, &str), usize>>::new();
+    let slots = (to - from).clamp(1, 50);
+    let width = ((to - from) / slots).max(1);
     let mut sessions = BTreeMap::new();
     let mut cursor = from;
     let mut state = "UNKNOWN";
+    let excluded: Vec<i64> = param(q, "exclude")
+        .into_iter()
+        .flat_map(|v| v.split(','))
+        .filter_map(|v| v.parse().ok())
+        .collect();
     while let Some(row) = rows.next()? {
         let t: i64 = row.get(0)?;
         let code: i64 = row.get(1)?;
@@ -171,11 +367,18 @@ fn history(
         };
         if t >= from {
             let start = row.get::<_, Option<i64>>(2)?.unwrap_or(t);
-            events.push(
-                json!({"agentId":id,"eventTimestamp":t,"startTimestamp":start,
+            if !excluded.contains(&code) {
+                events.push(
+                    json!({"agentId":id,"eventTimestamp":t,"startTimestamp":start,
                 "eventTypeCode":code,"eventTypeDesc":desc,"hasEventMessage":false}),
-            );
-            *marks.entry(t).or_default() += 1;
+                );
+                let idx = ((t - from) / width).min(slots - 1);
+                *marks
+                    .entry(idx)
+                    .or_default()
+                    .entry((code, desc))
+                    .or_default() += 1;
+            }
             sessions.insert(start, (if next == "RUNNING" { to } else { t }, next));
         } else {
             state = next;
@@ -213,7 +416,11 @@ fn history(
     }
     let marks: Vec<_> = marks
         .into_iter()
-        .map(|(t, n)| json!({"startTimestamp":t,"endTimestamp":t+1,"value":{"totalCount":n}}))
+         .map(|(i,counts)|{
+            let t=from+i*width;
+            let types:Vec<_>=counts.iter().map(|((code,desc),count)|json!({"code":code,"desc":desc,"count":count})).collect();
+            json!({"startTimestamp":t,"endTimestamp":if i==slots-1{to}else{t+width},"value":{"totalCount":counts.values().sum::<usize>(),"typeCounts":types}})
+        })
         .collect();
     Ok(
         json!({"agentEventTimeline":{"timelineSegments":marks},"agentStatusTimeline":{"includeWarning":warning,"timelineSegments":segments}}),
@@ -290,11 +497,25 @@ async fn chart(
     State(db): State<Db>,
     OriginalUri(uri): OriginalUri,
     headers: axum::http::HeaderMap,
-    Query(q): Query<Params>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Api {
+    let ids: Vec<_> = pairs
+        .iter()
+        .filter(|(k, _)| k == "agentIds")
+        .flat_map(|(_, v)| v.split(','))
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+        .collect();
+    if ids.len() > 100 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut q: Params = pairs.into_iter().collect();
+    if uri.path().contains("/apdexScore/") {
+        q.insert("metricDefinitionId".into(), "apdex".into());
+    }
     let (from, to) = period(&q)?;
     let service = service_header(&headers)?;
-    let scope = if uri.path().contains("agentStat") {
+    let scope = if uri.path().contains("agentStat") || uri.path().contains("getAgentStat") {
         "agent"
     } else {
         "application"
@@ -306,7 +527,7 @@ async fn chart(
     if def.is_null()
         || param(
             &q,
-            if scope == "agent" {
+            if scope == "agent" && ids.is_empty() {
                 "agentId"
             } else {
                 "applicationName"
@@ -317,6 +538,33 @@ async fn chart(
         return Err(StatusCode::BAD_REQUEST);
     }
     db.read(move |c| {
+        if !ids.is_empty() && scope == "agent" {
+            let mut groups = vec![];
+            let mut times = Value::Null;
+            for agent in ids {
+                q.insert("agentId".into(), agent.clone());
+                let mut data = stat_chart(c, &q, service.as_deref(), (from, to), &id, def, false)?;
+                times = data["timestamp"].take();
+                if let Some(sub) = data["metricValueGroups"].as_array_mut() {
+                    for mut group in sub.drain(..) {
+                        group["tags"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"name":"agentId","value":agent}));
+                        groups.push(group);
+                    }
+                } else {
+                    let mut vals = data["metricValues"].take();
+                    for v in vals.as_array_mut().unwrap() {
+                        v.as_object_mut().unwrap().remove("tagList");
+                    }
+                    groups.push(
+                        json!({"tags":[{"name":"agentId","value":agent}],"metricValues":vals}),
+                    );
+                }
+            }
+            return Ok(json!({"title":def["title"],"timestamp":times,"metricValueGroups":groups}));
+        }
         stat_chart(
             c,
             &q,
@@ -333,7 +581,7 @@ async fn chart(
 }
 
 // TimeWindowSlotCentricSampler chooses the slot count nearest to 200.
-fn window(duration: i64, min: i64) -> i64 {
+pub(super) fn window(duration: i64, min: i64) -> i64 {
     let low = (duration / 200 / min).max(1) * min;
     let high = low + min;
     if (duration - 200 * low).abs() * high < (duration - 200 * high).abs() * low {
@@ -491,4 +739,58 @@ fn stat_chart(
         });
     }
     Ok(json!({"title":def["title"],"timestamp":times,"metricValues":values}))
+}
+
+async fn counts(
+    State(db): State<Db>,
+    OriginalUri(uri): OriginalUri,
+    Query(q): Query<Params>,
+) -> Api {
+    let bad = StatusCode::BAD_REQUEST;
+    let day = |key, default| -> Result<i64, StatusCode> {
+        let ms = match param(&q, key) {
+            Some(s) => timestamp(s).ok_or(bad)?,
+            None => default,
+        };
+        if ms < 0 || chrono::DateTime::from_timestamp_millis(ms).is_none() {
+            return Err(bad);
+        }
+        Ok(ms / 86400000 * 86400000)
+    };
+    if uri.path().ends_with("insertAgentCount") {
+        let n = param(&q, "agentCount")
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|n| *n >= 0)
+            .ok_or(bad)?;
+        let t = day("timestamp", now())?;
+        db.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO agent_counts VALUES (?,?)",
+                params![t, n],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(unavailable)?;
+        return Ok(Json(json!({"result":"SUCCESS"})));
+    }
+    let latest = uri.path().ends_with("selectLatestAgentCount");
+    let size = if latest {
+        param(&q, "size")
+            .unwrap_or("1")
+            .parse::<u32>()
+            .map_err(|_| bad)? as i64
+    } else {
+        -1
+    };
+    let from = day("from", 0)?;
+    let to = if latest { i64::MAX } else { day("to", now())? };
+    db.read(move|c|{
+        let mut st=c.prepare("SELECT day,agents FROM agent_counts WHERE day BETWEEN ? AND ? ORDER BY day DESC LIMIT ?")?;
+        let rows=st.query_map(params![from,to,size],|r|{
+            let t=r.get::<_,i64>(0)?;
+            Ok(json!({"timestamp":t,"dateVal":chrono::DateTime::from_timestamp_millis(t).map(|v|v.format("%Y-%m-%d %H:%M:%S").to_string()),"agentCount":r.get::<_,i64>(1)?}))
+        })?;
+        Ok(json!(rows.collect::<Result<Vec<_>,_>>()?))
+    }).await.map(Json).map_err(unavailable)
 }

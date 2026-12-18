@@ -107,7 +107,8 @@ fn logs(tx: &Transaction, req: ExportLogsServiceRequest) -> Result<()> {
                     })?,
                     trace_id: optional_id(&l.trace_id, 16)?,
                     span_id: optional_id(&l.span_id, 8)?,
-                    payload: json!({"record":l,"resource":group.resource,"scope":scope.scope}),
+                    payload: json!({"record":l,"resource":group.resource,"scope":scope.scope,
+                        "host":label(&group.resource,"host.name"),"file":l.attributes.iter().find(|a|matches!(a.key.as_str(),"log.file.name"|"log.file.path")).and_then(|a|a.value.as_ref()?.value.as_ref()).and_then(|v|if let any_value::Value::StringValue(s)=v{Some(s)}else{None})}),
                 })?;
             }
         }
@@ -318,8 +319,86 @@ async fn receive<T: Message + Default + DeserializeOwned + 'static>(
         }
     }
 }
+async fn telegraf(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Result<StatusCode, StatusCode> {
+    let bad = StatusCode::BAD_REQUEST;
+    let group = headers
+        .get("hostGroupName")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| {
+            s.len() <= 255
+                && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        .ok_or(bad)?
+        .to_owned();
+    let mut samples = vec![];
+    for metric in body["metrics"].as_array().ok_or(bad)? {
+        let host = metric["tags"]["host"]
+            .as_str()
+            .filter(|s| {
+                s.starts_with(|c: char| c.is_ascii_lowercase())
+                    && s.len() <= 256
+                    && s.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+                    })
+            })
+            .ok_or(bad)?;
+        let name = metric["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(bad)?;
+        let time_ns = metric["timestamp"]
+            .as_i64()
+            .filter(|t| *t > 0)
+            .and_then(|t| t.checked_mul(1000000000))
+            .ok_or(bad)?;
+        let tags = metric["tags"]
+            .as_object()
+            .ok_or(bad)?
+            .iter()
+            .filter(|(k, _)| k.as_str() != "host")
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join(",");
+        for (field, v) in metric["fields"].as_object().ok_or(bad)? {
+            let Some(value) = v.as_f64() else { continue };
+            if samples.len() >= 10000 {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            samples.push(Metric {
+                service: group.clone(),
+                name: format!("{name}.{field}"),
+                time_ns,
+                value: Some(value),
+                payload: json!({"telegraf":true,"host":host,"tags":tags}),
+            });
+        }
+    }
+    if samples.is_empty() {
+        return Err(bad);
+    }
+    db.write(move |tx| {
+        for sample in samples {
+            tx.append_metric(sample)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(StatusCode::OK)
+}
 pub fn http() -> Router<Db> {
     Router::new()
+        .route("/telegraf", post(telegraf))
+        .route(
+            "/opentelemetry",
+            post(|State(db): State<Db>, h: HeaderMap, b: Bytes| receive(db, h, b, metrics)),
+        )
         .route(
             "/v1/traces",
             post(|State(db): State<Db>, h: HeaderMap, b: Bytes| receive(db, h, b, traces)),

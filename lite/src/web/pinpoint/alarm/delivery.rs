@@ -344,10 +344,14 @@ pub(super) fn enqueue(
             }
         }
         if old["webhookSend"] == true {
+            let bindings = load(c, svc, "webhookSendInfo")?;
             for w in load(c, svc, "webhook")? {
                 if old["webhookIds"]
                     .as_array()
                     .is_some_and(|ids| ids.contains(&w["webhookId"]))
+                    || bindings
+                        .iter()
+                        .any(|b| b["ruleId"] == old["ruleId"] && b["webhookId"] == w["webhookId"])
                 {
                     channels.push(json!({"methodType":"WEBHOOK","destination":w["url"]}));
                 }

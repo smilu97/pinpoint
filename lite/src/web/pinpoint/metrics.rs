@@ -14,6 +14,10 @@ pub fn routes() -> Router<Db> {
             "/api/systemMetric/hostGroup/host/collectedMetricData",
             get(hosts),
         )
+        .route("/api/otlp/metricGroups", get(properties))
+        .route("/api/otlp/metrics", get(properties))
+        .route("/api/otlp/tags", get(properties))
+        .route("/api/otlp/chart", get(old_chart))
         .route("/api/otlp/metricDef/property", get(properties))
         .route(
             "/api/otlp/metricDef/userDefined",
@@ -48,10 +52,23 @@ async fn hosts(
     }
     db.read(move |c| {
         let group = param(&q, "hostGroupName");
+        let host=param(&q,"hostName");
+        let mut st=c.prepare("SELECT DISTINCT service,json_extract(payload,'$.host'),name,json_extract(payload,'$.tags') FROM metrics WHERE json_extract(payload,'$.telegraf')=1 AND (?1 IS NULL OR service=?1) AND (?2 IS NULL OR json_extract(payload,'$.host')=?2)")?;
+        let mut rows=st.query(params![group,host])?;
+        let mut names=BTreeSet::new();
+        let mut fields=BTreeMap::new();
+        let mut tags=BTreeSet::new();
+        while let Some(row)=rows.next()?{
+            names.insert(row.get::<_,String>(if group.is_none(){0}else{1})?);
+            let name:String=row.get(2)?;
+            let tag:String=row.get(3)?;
+            if param(&q,"metricDefinitionId")==Some(&name){tags.insert(tag.clone());}
+            fields.insert(name,!tag.is_empty());
+        }
         let agents = super::inspector::registry(c, &Params::new(), group)?;
         let field = if path.ends_with("hostGroup") { "serviceName" } else { "hostName" };
         if path.ends_with("/host") || path.ends_with("hostGroup") {
-            let names: BTreeSet<_> = agents.iter().filter_map(|a| a[field].as_str()).collect();
+            names.extend(agents.iter().filter_map(|a|a[field].as_str().map(String::from)));
             return Ok(json!(names));
         }
         let ids: BTreeSet<_> = agents
@@ -60,14 +77,31 @@ async fn hosts(
             .filter_map(|a| a["agentId"].as_str())
             .collect();
         if path.ends_with("Tags") {
+            if !tags.is_empty(){return Ok(json!(tags));}
             return Ok(json!(ids));
         }
         let Some((from, to)) = range else {
-            return Ok(json!(HOST_FIELDS
-                .iter()
-                .map(|(name, _, _)| json!({"metricDefinitionId":name,"tagGroup":false}))
-                .collect::<Vec<_>>()));
+            if !ids.is_empty(){fields.extend(HOST_FIELDS.iter().map(|(n,_,_)|(n.to_string(),false)));}
+            return Ok(json!(fields.into_iter().map(|(name,tag)|json!({"metricDefinitionId":name,"tagGroup":tag})).collect::<Vec<_>>()));
         };
+        if let Some(metric)=param(&q,"metricDefinitionId").filter(|k|fields.contains_key(*k)){
+            let mut st=c.prepare("SELECT time_ns/1000000,value,json_extract(payload,'$.tags') FROM metrics WHERE service=?1 AND name=?2 AND time_ns BETWEEN ?3 AND ?4 AND json_extract(payload,'$.host')=?5 AND json_extract(payload,'$.telegraf')=1 AND (?6 IS NULL OR json_extract(payload,'$.tags')=?6) ORDER BY time_ns LIMIT 50000")?;
+            let mut rows=st.query(params![group,metric,from*1000000,to*1000000,host,param(&q,"tags")])?;
+            let mut times=BTreeSet::new();
+            let mut values=BTreeMap::new();
+            while let Some(row)=rows.next()?{
+                let t=row.get::<_,i64>(0)?;
+                times.insert(t);
+                values.entry(row.get::<_,String>(2)?).or_insert_with(BTreeMap::new).insert(t,row.get::<_,f64>(1)?);
+            }
+            let series:Vec<_>=values.iter().map(|(k,v)|json!({"fieldName":if k.is_empty(){metric}else{k},"values":times.iter().map(|t|v.get(t)).collect::<Vec<_>>()})).collect();
+            return Ok(json!({"timestamp":times,"title":metric,"metricValueGroups":[{"groupName":metric,"unit":"","chartType":"line","metricValues":series}]}));
+        }
+        if let Some(metric)=param(&q,"metricDefinitionId").filter(|v|matches!(*v,"cpu"|"mem"|"disk"|"net"|"diskio"|"system"|"swap")) {
+            let step=super::inspector::window(to-from,10000);
+            let times:Vec<_>=(from/step*step..=to).step_by(step as usize).collect();
+            return Ok(json!({"title":metric,"timestamp":times,"metricValueGroups":[]}));
+        }
         let (name, key, unit) = HOST_FIELDS
             .iter()
             .find(|(k, _, _)| Some(*k) == param(&q, "metricDefinitionId"))
@@ -119,6 +153,7 @@ fn tags(a: &Value) -> String {
         .join(",")
 }
 async fn properties(
+    OriginalUri(uri): OriginalUri,
     State(db): State<Db>,
     headers: axum::http::HeaderMap,
     Query(q): Query<Params>,
@@ -129,8 +164,8 @@ async fn properties(
         .ok_or(StatusCode::BAD_REQUEST)?
         .clone();
     db.read(move |c| {
-        let mut st = c.prepare("SELECT DISTINCT coalesce(json_extract(payload,'$.scope.name'),''),name,coalesce(json_extract(payload,'$.metric.unit'),''),coalesce(json_extract(payload,'$.point.attributes'),'[]'),json_extract(payload,'$.kind') FROM metrics WHERE json_extract(payload,'$.kind') IS NOT NULL AND coalesce(json_extract(payload,'$.application'),service)=?1 AND (?2 IS NULL OR service=?2)")?;
-        let mut rows = st.query(params![app, svc])?;
+        let mut st = c.prepare("SELECT DISTINCT coalesce(json_extract(payload,'$.scope.name'),''),name,coalesce(json_extract(payload,'$.metric.unit'),''),coalesce(json_extract(payload,'$.point.attributes'),'[]'),json_extract(payload,'$.kind') FROM metrics WHERE json_extract(payload,'$.kind') IS NOT NULL AND coalesce(json_extract(payload,'$.application'),service)=?1 AND (?2 IS NULL OR service=?2) AND (?3 IS NULL OR json_extract(payload,'$.agent')=?3)")?;
+        let mut rows = st.query(params![app, svc,param(&q,"agentId")])?;
         let mut by_metric = BTreeMap::new();
         while let Some(r) = rows.next()? {
             let key = (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(4)?);
@@ -156,8 +191,19 @@ async fn properties(
                 .or_insert_with(Vec::new)
                 .push(json!({"metricName":name,"tagClusterList":tags,"fieldClusterList":columns}));
         }
+        if uri.path().ends_with("/metricGroups"){return Ok(json!(groups.keys().collect::<Vec<_>>()));}
+        if uri.path().ends_with("/metrics")||uri.path().ends_with("/tags"){
+            let mut items=BTreeSet::new();
+            for entry in groups.get(param(&q,"metricGroupName").unwrap_or("")).into_iter().flatten(){
+                if uri.path().ends_with("/metrics"){items.insert(entry["metricName"].as_str().unwrap());}
+                else if entry["metricName"].as_str()==param(&q,"metricName"){
+                    for tag in entry["tagClusterList"].as_array().unwrap(){items.insert(tag["tagGroup"].as_str().unwrap());}
+                }
+            }
+            return Ok(json!(items));
+        }
         let list: Vec<_> = groups.iter().map(|(k, v)| json!({"metricGroupName":k,"metricList":v})).collect();
-        Ok(json!({"metricGroupList":list,"chartTypeList":["line","bar","area"],"aggregationFunctionList":["AVG","MIN","MAX","SUM","COUNT"]}))
+        Ok(json!({"metricGroupList":list,"chartTypeList":["line","area","bar"],"aggregationFunctionList":["avg","sum","min","max","latest"]}))
     })
     .await
     .map(Json)
@@ -219,6 +265,19 @@ async fn save(
     .await
     .map(Json)
     .map_err(unavailable)
+}
+async fn old_chart(
+    state: State<Db>,
+    headers: axum::http::HeaderMap,
+    Query(mut q): Query<Params>,
+) -> Api {
+    let tag = q.remove("tag").ok_or(StatusCode::BAD_REQUEST)?;
+    q.insert("tags".into(), tag);
+    let Json(data) = data_post(state, headers, Json(json!(q))).await?;
+    let fields:Vec<_>=data["metricValues"].as_array().unwrap().iter().map(|v|json!({"fieldName":v["legendName"],"values":v["values"],"description":"","unit":data["unit"],"chartType":data["chartType"],"version":"","aggregationTemporality":"","summary":{}})).collect();
+    Ok(Json(
+        json!({"fields":fields,"timestamp":data["timestamp"],"description":""}),
+    ))
 }
 async fn data_get(
     state: State<Db>,
@@ -345,6 +404,14 @@ fn series(
             }
         }
     }
+    if times.is_empty() && param(q, "samplingInterval").is_some() {
+        let times: Vec<_> = (from / step * step..=to).step_by(step as usize).collect();
+        let mut empty = json!({"unit":unit,"chartType":param(q,"chartType").unwrap_or("line"),"timestamp":times,"metricValues":[]});
+        if !c.query_row("SELECT EXISTS(SELECT 1 FROM metrics WHERE name=? AND json_extract(payload,'$.kind') IS NOT NULL AND coalesce(json_extract(payload,'$.application'),service)=? AND (?3 IS NULL OR service=?3) AND coalesce(json_extract(payload,'$.scope.name'),'')=?4)",params![q["metricName"],q["applicationName"],svc,param(q,"metricGroupName").unwrap_or_default()],|r|r.get::<_,bool>(0))?{
+            empty["message"]=json!("There is no metadata for the metric query.");
+        }
+        return Ok(empty);
+    }
     let mut results = vec![];
     for (name, points) in series {
         let values: Vec<_> = times
@@ -357,6 +424,7 @@ fn series(
                         .as_str()
                     {
                         "COUNT" => v.len() as f64,
+                        "LATEST" => *v.last().unwrap(),
                         "SUM" => v.iter().sum(),
                         "MAX" => v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
                         "MIN" => v.iter().copied().fold(f64::INFINITY, f64::min),

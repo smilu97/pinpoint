@@ -10,6 +10,24 @@ pub fn routes() -> Router<Db> {
     Router::new()
         .route("/api/v2/services", get(services).post(services))
         .route("/api/v2/services/service", delete(services))
+        .route(
+            "/api/webhook",
+            get(items).post(items).put(items).delete(items),
+        )
+        .route(
+            "/api/webhookSendInfo",
+            get(items).post(items).put(items).delete(items),
+        )
+        .route(
+            "/api/application/webhookSendInfo",
+            get(items).post(items).put(items).delete(items),
+        )
+        .route(
+            "/api/alarmRule",
+            get(items).post(items).put(items).delete(items),
+        )
+        .route("/api/alarmRule/checker", get(|| async { Json(CHECKERS) }))
+        .route("/api/alarmRule/includeWebhooks", post(items).put(items))
         .route("/api/user", get(items).post(items).put(items).delete(items))
         .route("/api/userGroup", get(items).post(items).delete(items))
         .route(
@@ -32,6 +50,12 @@ pub fn routes() -> Router<Db> {
             "/api/application/alarmRule/checker",
             get(|| async { Json(CHECKERS) }),
         )
+        .route("/api/admin/agentIdMap", get(admin_map))
+        .route("/api/admin/duplicateAgentIdMap", get(admin_map))
+        .route("/api/admin/getInactiveAgents", get(admin_map))
+        .route("/api/admin/removeInactiveAgents", get(admin_map))
+        .route("/api/admin/removeAgentId", get(remove))
+        .route("/api/admin/removeApplicationName", get(remove))
         .route("/api/admin/applications", delete(remove))
         .route("/api/admin/agents", delete(remove))
         .route("/api/isAvailableApplicationName", get(available))
@@ -39,15 +63,25 @@ pub fn routes() -> Router<Db> {
         .route("/api/getAgentInstallationInfo", get(installation))
         .route("/api/bind", post(bind))
 }
-const CHECKERS: [&str; 6] = [
-    "ERROR_RATE",
-    "SLOW_RATE",
-    "TOTAL_COUNT",
-    "JVM_CPU_USAGE",
-    "SYSTEM_CPU_USAGE",
-    "HEAP_USAGE_RATE",
+const CHECKERS: [&str; 17] = [
+    "SLOW COUNT",
+    "SLOW RATE",
+    "ERROR COUNT",
+    "ERROR RATE",
+    "TOTAL COUNT",
+    "APDEX SCORE",
+    "SLOW COUNT TO CALLEE",
+    "SLOW RATE TO CALLEE",
+    "ERROR COUNT TO CALLEE",
+    "ERROR RATE TO CALLEE",
+    "TOTAL COUNT TO CALLEE",
+    "HEAP USAGE RATE",
+    "JVM CPU USAGE RATE",
+    "SYSTEM CPU USAGE RATE",
+    "DATASOURCE CONNECTION USAGE RATE",
+    "DEADLOCK OCCURRENCE",
+    "FILE DESCRIPTOR COUNT",
 ];
-
 async fn installation() -> Json<Value> {
     Json(json!({"code":0,"message":{
         "version":"4.0.1",
@@ -66,7 +100,7 @@ async fn services(
         return db
             .read(|c| {
                 let mut st =
-                    c.prepare("SELECT name FROM services UNION SELECT 'DEFAULT' ORDER BY 1")?;
+                    c.prepare("SELECT name FROM services WHERE name!='DEFAULT' ORDER BY 1")?;
                 let rows = st.query_map([], |r| r.get::<_, String>(0))?;
                 Ok(json!(rows.collect::<Result<Vec<_>, _>>()?))
             })
@@ -127,24 +161,74 @@ async fn available(
     }
     Ok(Json(json!({"code":0,"message":"OK"})))
 }
-async fn remove(
-    State(db): State<Db>,
-    OriginalUri(uri): OriginalUri,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<Params>,
-) -> Result<&'static str, StatusCode> {
+type Role = Option<axum::Extension<crate::web::login::Admin>>;
+fn require_admin(q: &Params, admin: Role) -> Result<(), StatusCode> {
+    if admin.is_some() {
+        return Ok(());
+    }
     let secret = std::env::var("PINPOINT_ADMIN_PASSWORD")
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or(StatusCode::FORBIDDEN)?;
-    if param(&q, "password") != Some(&secret) {
+    if param(q, "password") != Some(&secret) {
         return Err(StatusCode::FORBIDDEN);
     }
+    Ok(())
+}
+async fn admin_map(
+    State(db): State<Db>,
+    OriginalUri(uri): OriginalUri,
+    headers: axum::http::HeaderMap,
+    role: Role,
+    Query(q): Query<Params>,
+) -> Result<axum::response::Response, StatusCode> {
+    require_admin(&q, role)?;
+    let service = service_header(&headers)?.unwrap_or_else(|| "DEFAULT".into());
+    let inactive = uri.path().ends_with("InactiveAgents");
+    let remove = uri.path().ends_with("removeInactiveAgents");
+    if inactive && !remove && param(&q, "applicationName").is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let days = param(&q, "durationDays")
+        .unwrap_or("30")
+        .parse::<u32>()
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .max(30);
+    let cutoff = now() - i64::from(days) * 86400000;
+    let result=db.write(move|c|{
+        let mut map=BTreeMap::<String,Vec<Value>>::new();
+        let mut seen=HashSet::new();
+        for row in inspector::registry(c,&q,Some(&service))?{
+            let app=row["applicationName"].as_str().unwrap();
+            let id=row["agentId"].as_str().unwrap();
+            if !seen.insert((app.to_owned(),id.to_owned())) || inactive && row["lastStateUpdateTimestamp"].as_i64().unwrap_or(0)>=cutoff{continue;}
+            if remove{
+                c.execute("DELETE FROM metadata WHERE kind='agent' AND json_extract(session,'$[0]')=? AND json_extract(session,'$[1]')=? AND json_extract(session,'$[2]')=? AND updated*1000<?",params![service,app,id,cutoff])?;
+            }
+            map.entry(id.into()).or_default().push(json!({"applicationName":app,"serviceType":row["serviceType"],"code":row["serviceTypeCode"]}));
+        }
+        if uri.path().ends_with("duplicateAgentIdMap"){map.retain(|_,v|v.len()>1);}
+        Ok(map)
+    }).await.map_err(unavailable)?;
+    Ok(if remove {
+        "OK".into_response()
+    } else {
+        Json(result).into_response()
+    })
+}
+async fn remove(
+    State(db): State<Db>,
+    OriginalUri(uri): OriginalUri,
+    headers: axum::http::HeaderMap,
+    admin: Role,
+    Query(q): Query<Params>,
+) -> Result<&'static str, StatusCode> {
+    require_admin(&q, admin)?;
     let service = service_header(&headers)?.unwrap_or_else(|| "DEFAULT".into());
     let app = param(&q, "applicationName")
         .ok_or(StatusCode::BAD_REQUEST)?
         .to_owned();
-    let agent = if uri.path().ends_with("/agents") {
+    let agent = if uri.path().ends_with("/agents") || uri.path().ends_with("/removeAgentId") {
         Some(
             param(&q, "agentId")
                 .ok_or(StatusCode::BAD_REQUEST)?
@@ -155,12 +239,13 @@ async fn remove(
     };
     let ty = param(&q, "serviceTypeName")
         .or_else(|| param(&q, "serviceTypeCode")?.parse().ok().map(kind))
+        .or_else(|| uri.path().contains("/remove").then_some("*"))
         .ok_or(StatusCode::BAD_REQUEST)?
         .to_owned();
     db.write(move |tx| {
         let rows = inspector::registry(tx, &q, Some(&service))?;
         for row in rows {
-            if row["serviceType"] == ty {
+            if ty=="*" || row["serviceType"] == ty {
                 tx.execute("DELETE FROM metadata WHERE kind='agent' AND json_extract(session,'$[0]')=? AND json_extract(session,'$[1]')=? AND json_extract(session,'$[2]')=?", params![service, app, row["agentId"].as_str()])?;
             }
         }
@@ -310,9 +395,17 @@ async fn items(
                             });
                         }
                     }
+                    "webhookSendInfo" => {
+                        for key in ["ruleId", "webhookId"] {
+                            if let Some(id) = param(&q, key) {
+                                values.retain(|v| v[key] == id);
+                            }
+                        }
+                    }
                     "member" => {
                         values.retain(|v| v["userGroupId"].as_str() == param(&q, "userGroupId"));
                         for v in &mut values {
+                            v["number"] = Value::Null;
                             if let Some(user) =
                                 find(c, &svc, "user", v["memberId"].as_str().unwrap_or(""))?
                             {
@@ -356,12 +449,13 @@ async fn items(
     let id = match kind.as_str() {
         "user" => "userId",
         "userGroup" => "id",
+        "webhookSendInfo" => "webhookSendInfoId",
         "webhook" => "webhookId",
         "alarmRule" => "ruleId",
         _ => "memberId",
     };
     let create = method == Method::POST;
-    let key = if create && matches!(id, "webhookId" | "ruleId") {
+    let key = if create && matches!(id, "webhookId" | "ruleId" | "webhookSendInfoId") {
         String::new()
     } else {
         field(&v, id).ok_or(StatusCode::BAD_REQUEST)?.to_owned()
@@ -374,6 +468,7 @@ async fn items(
             return Err(StatusCode::BAD_REQUEST);
         }
         let required: &[&str] = match kind.as_str() {
+            "webhookSendInfo" => &["webhookId", "ruleId"],
             "webhook" => &["url", "alias", "applicationId"],
             "alarmRule" => &["applicationId", "checkerName"],
             "user" => &["name"],
@@ -382,6 +477,31 @@ async fn items(
         if required.iter().any(|k| field(&v, k).is_none()) {
             return Err(StatusCode::BAD_REQUEST);
         }
+    }
+    if kind == "webhook" && method != Method::DELETE {
+        let url = field(&v, "url").ok_or(StatusCode::BAD_REQUEST)?;
+        let uri = url
+            .parse::<axum::http::Uri>()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let host = uri
+            .host()
+            .ok_or(StatusCode::BAD_REQUEST)?
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !matches!(uri.scheme_str(), Some("https" | "http"))
+            || url.contains(['@', '#', '\\'])
+            || host.is_empty()
+            || matches!(host.as_str(), "localhost" | "local")
+            || host.ends_with(".localhost")
+            || host.ends_with(".local")
+            || host.starts_with('[')
+            || host.split('.').all(|v| v.parse::<u32>().is_ok())
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if kind == "alarmRule" && method != Method::DELETE {
+        v["applicationName"] = v["applicationId"].clone();
     }
     let res = db
         .write(move |c| {
@@ -400,8 +520,16 @@ async fn items(
             if !create && old.is_none() {
                 return Ok(Err(StatusCode::NOT_FOUND));
             }
+            if kind=="webhookSendInfo" && method!=Method::DELETE {
+                for (entity, field_name) in [("alarmRule","ruleId"),("webhook","webhookId")] {
+                    if find(c,&svc,entity,field(&v,field_name).unwrap())?.is_none(){return Ok(Err(StatusCode::NOT_FOUND));}
+                }
+            }
             if method == Method::DELETE {
                 erase(c, &svc, &kind, &key)?;
+                if matches!(kind.as_str(),"webhook"|"alarmRule"){
+                    c.execute("DELETE FROM settings WHERE service=? AND kind='webhookSendInfo' AND json_extract(data,?)=?",params![svc,format!("$.{id}"),key])?;
+                }
                 if kind == "alarmRule" {
                     alarm::remove_rule(c, &svc, &key)?;
                 }
@@ -417,10 +545,14 @@ async fn items(
                         }
                     }
                 }
+                if kind=="user"{
+                    v["number"]=old.as_ref().and_then(|v|v.get("number")).cloned().unwrap_or_else(||json!(number));
+                    if v["phoneCountryCode"].is_null(){v["phoneCountryCode"]=json!(0);}
+                }
                 if matches!(kind.as_str(), "member" | "userGroup") {
                     v["number"] = json!(number);
                 }
-                if matches!(id, "webhookId" | "ruleId") {
+                if matches!(id, "webhookId" | "ruleId" | "webhookSendInfoId") {
                     v[id] = json!(key);
                 }
                 if kind == "alarmRule" {
@@ -428,21 +560,9 @@ async fn items(
                     alarm::check(c, &svc, &rule, now())?;
                 }
                 put(c, &svc, &kind, &key, &v)?;
-                if kind == "userGroup" {
-                    if let Some(user) = field(&v, "userId") {
-                        if find(c, &svc, "user", user)?.is_some() {
-                            put(
-                                c,
-                                &svc,
-                                "member",
-                                &json!([key, user]).to_string(),
-                                &json!({"userGroupId":key,"memberId":user,"number":number}),
-                            )?;
-                        }
-                    }
-                }
             }
-            if kind=="user"{return Ok(Ok(json!({"result":"SUCCESS"})));}
+            if kind=="userGroup" && method==Method::POST {return Ok(Ok(json!({"result":"SUCCESS","number":number})));}
+            if !create || matches!(kind.as_str(),"user"|"userGroup"|"member"){return Ok(Ok(json!({"result":"SUCCESS"})));}
             Ok(Ok(json!({"result":"SUCCESS",(id):v[id]})))
         })
         .await

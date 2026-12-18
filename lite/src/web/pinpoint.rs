@@ -1,4 +1,6 @@
 use super::*;
+mod histograms;
+use histograms::date;
 use serde_json::json;
 
 fn now() -> i64 {
@@ -41,28 +43,48 @@ async fn config() -> Json<Value> {
                 | "enableServerMapRealTime"
         ));
     }
-    for key in [
-        "enableHeatmap",
-        "enableServerMapRealTime",
-        "enableServerSideScanForScatter",
-        "useStatisticsAgentState",
-        "sampleScatter",
-        "enableServiceMap",
+    for (key, label) in [
+        (
+            "enableServerMapRealTime",
+            "Enable real-time update in the server-map.",
+        ),
+        (
+            "enableServerSideScanForScatter",
+            "Enable server-side scanning to query the data in the scatter chart.",
+        ),
+        (
+            "useStatisticsAgentState",
+            "Uses statistics-based agent state in the server map.",
+        ),
+        ("sampleScatter", "Sample data in the scatter chart."),
+        (
+            "enableServiceMap",
+            "Enable service-based application map grouping.",
+        ),
     ] {
-        v[format!("experimental.{key}.value")] = json!(false);
-        v[format!("experimental.{key}.description")] = json!("");
+        v[format!("experimental.{key}.value")] = json!(key == "sampleScatter");
+        v[format!("experimental.{key}.description")] = json!(label);
     }
-    for key in [
-        "inspector",
-        "serverMap",
-        "exceptionTrace",
-        "otlpMetric",
-        "systemMetric",
-        "uriStat",
+    for (key, days) in [
+        ("inspector", 42),
+        ("serverMap", 2),
+        ("exceptionTrace", 7),
+        ("otlpMetric", 28),
+        ("systemMetric", 28),
+        ("uriStat", 28),
     ] {
-        v[format!("periodMax.{key}")] = json!(2);
-        v[format!("periodInterval.{key}")] =
-            json!(["5m", "20m", "1h", "3h", "6h", "12h", "1d", "2d"]);
+        let mut periods = vec!["5m", "20m", "1h", "3h", "6h", "12h", "1d", "2d"];
+        if days >= 7 {
+            periods.push("1w");
+        }
+        if days == 28 {
+            periods.extend(["2w", "4w"]);
+        }
+        if days == 42 {
+            periods.extend(["3w", "6w"]);
+        }
+        v[format!("periodMax.{key}")] = json!(days);
+        v[format!("periodInterval.{key}")] = json!(periods);
     }
     v["experimental.enableServiceMap.value"] =
         json!(std::env::var("PINPOINT_SERVICE_MAP").as_deref() == Ok("true"));
@@ -89,8 +111,10 @@ const TYPES: &[(i64, &str)] = &[
     (1999, "APACHE_DUBBO_PROVIDER"),
 ];
 fn kind(code: i64) -> &'static str {
+    const REGISTERED: &[(i64, &str)] = include!(concat!(env!("OUT_DIR"), "/types.rs"));
     TYPES
         .iter()
+        .chain(REGISTERED)
         .find(|(n, _)| *n == code)
         .map_or("UNKNOWN", |t| t.1)
 }
@@ -168,7 +192,7 @@ fn period(q: &Params) -> Result<(i64, i64), StatusCode> {
             .ok_or(StatusCode::BAD_REQUEST)
     };
     let (from, to) = (parse("from")?, parse("to")?);
-    if from < 0 || to <= from || to > i64::MAX / 1000000 || to - from > 172800000 {
+    if from < 0 || to <= from || to > i64::MAX / 1000000 || to - from > 42 * 86400000 {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok((from, to))
@@ -181,6 +205,8 @@ pub fn routes() -> Router<Db> {
         .merge(analytics::routes())
         .merge(settings::routes())
         .merge(alarm::routes())
+        .route("/serverTime", get(time))
+        .route("/api/filterServerMap", get(search))
         .route("/api/serverTime", get(time))
         .route("/api-public/serverTime", get(time))
         .route("/api/configuration", get(config))
@@ -196,6 +222,36 @@ pub fn routes() -> Router<Db> {
         .route("/api/statistics/links", get(search))
         .route("/api/getScatterData", get(search))
         .route("/api/heatmap/applicationData", get(search))
+        .route("/api/getWas/histogram", get(search))
+        .route("/api/getWas/histogramData", get(search))
+        .route("/api/getWas/responseStatistics", get(search))
+        .route("/api/getWas/serverHistogramData", get(search))
+        .route("/api/getWas/:type/chart", get(search))
+        .route("/api/getLink/histogramData", get(search))
+        .route("/api/getLink/:type/chart", get(search))
+        .route("/api/getLinkTimeHistogramData", get(search))
+        .route("/api/servermap/getLinkTimeHistogramData", get(search))
+        .route("/api/getResponseTimeHistogramData", get(search))
+        .route("/api/servermap/getResponseTimeHistogramData", get(search))
+        .route("/api/getApplicationStat/apdexScore/chart", get(search))
+        .route("/api/getAgentStat/apdexScore/chart", get(search))
+        .route(
+            "/api/getResponseTimeHistogramDataV2",
+            get(search).post(legacy_post),
+        )
+        .route(
+            "/api/servermap/getResponseTimeHistogramDataV2",
+            get(search).post(legacy_post),
+        )
+        .route(
+            "/api/getNode/histogramData",
+            axum::routing::post(legacy_post),
+        )
+        .route(
+            "/api/getNode/serverHistogramData",
+            axum::routing::post(legacy_post),
+        )
+        .route("/api/getNode/:type/chart", axum::routing::post(legacy_post))
         .route("/api/getApdexScore", get(search))
 }
 
@@ -229,12 +285,17 @@ struct Search {
     application_name: String,
     service_type_name: Option<String>,
     service_type_code: Option<i64>,
+    from_application_name: Option<String>,
+    from_service_type_code: Option<i64>,
+    to_application_name: Option<String>,
+    to_service_type_code: Option<i64>,
     agent_id: Option<String>,
     node_key: Option<String>,
     link_key: Option<String>,
     caller_range: Option<u8>,
     callee_range: Option<u8>,
     bidirectional: Option<bool>,
+    use_statistics_agent_state: Option<bool>,
     limit: Option<usize>,
     x_group_unit: Option<i64>,
     y_group_unit: Option<i64>,
@@ -274,6 +335,16 @@ impl LinkStats {
     }
 }
 impl Stats {
+    fn slots(&self, n: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| {
+                self.series
+                    .get(&i)
+                    .filter(|a| a[8] > 0)
+                    .map_or(-1., |a| ((a[0] + a[1] / 2) * 1000 / a[8]) as f64 / 1000.)
+            })
+            .collect()
+    }
     fn add(&mut self, index: usize, ms: i64, error: bool) {
         let bin = if error {
             4
@@ -333,6 +404,22 @@ impl Node {
     fn error_count(&self) -> usize {
         self.agents.values().filter(|s| s.counts[4] > 0).count()
     }
+    fn node_key(&self, key: &str) -> String {
+        let code = self.info["serviceTypeCode"].as_i64().unwrap_or_default();
+        if self.info["nodeCategory"] == "DATABASE" {
+            format!(
+                "{}^{}",
+                self.info["applicationName"].as_str().unwrap(),
+                kind(code)
+            )
+        } else {
+            key.split_once('^')
+                .map(|(_, tail)| tail)
+                .filter(|tail| tail.contains('^'))
+                .unwrap_or(key)
+                .into()
+        }
+    }
     fn view(&self, key: &str, n: usize) -> Value {
         let mut v = self.stats.view(n);
         v.as_object_mut()
@@ -345,7 +432,13 @@ impl Node {
             .collect();
         v["agents"] = json!(agents);
         v["key"] = json!(key);
-        v["nodeKey"] = json!(key);
+        v["nodeKey"] = json!(self.node_key(key));
+        if self.info["nodeCategory"] != "SERVER" {
+            for a in v["agents"].as_array_mut().unwrap() {
+                a["name"] = Value::Null;
+            }
+        }
+        v["apdexSlot"] = json!(self.stats.slots(n));
         v["serviceKey"] = json!(format!(
             "{}^{key}",
             self.info["serviceName"].as_str().unwrap()
@@ -358,6 +451,26 @@ impl Node {
     }
 }
 
+async fn legacy_post(
+    state: State<Db>,
+    uri: OriginalUri,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<Params>,
+    Json(mut body): Json<Value>,
+) -> Api {
+    if let Some(o) = body.as_object_mut() {
+        for (key, value) in params {
+            o.insert(key, json!(value));
+        }
+        for k in ["from", "to"] {
+            if o.get(k).is_some_and(Value::is_number) {
+                o[k] = json!(o[k].to_string());
+            }
+        }
+    }
+    let q = serde_json::from_value(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    search(state, uri, headers, Query(q)).await
+}
 async fn search(
     State(db): State<Db>,
     OriginalUri(uri): OriginalUri,
@@ -366,6 +479,28 @@ async fn search(
 ) -> Api {
     let bad = StatusCode::BAD_REQUEST;
     q.service = service_header(&headers)?;
+    if uri.path().contains("/getLink") {
+        if let (Some(src), Some(dst), Some(a), Some(b)) = (
+            &q.from_application_name,
+            &q.to_application_name,
+            q.from_service_type_code,
+            q.to_service_type_code,
+        ) {
+            q.link_key = Some(format!(
+                "{src}^{}~{dst}^{}",
+                kind(a),
+                kind(b).trim_end_matches("_EXECUTE_QUERY")
+            ));
+        }
+        let (source, _) = q
+            .link_key
+            .as_deref()
+            .and_then(|k| k.split_once('~'))
+            .ok_or(bad)?;
+        let (app, ty) = source.rsplit_once('^').ok_or(bad)?;
+        q.application_name = app.into();
+        q.service_type_name = Some(ty.into());
+    }
     let from = timestamp(&q.from).ok_or(bad)?;
     let to = timestamp(&q.to).ok_or(bad)?;
     if q.min_elapsed_time.unwrap_or(0) < 0
@@ -382,6 +517,16 @@ async fn search(
         return Err(bad);
     }
     let path = uri.path().to_string();
+    if !path.ends_with("/links") && !path.contains("/getLink") {
+        q.link_key = None;
+    }
+    if path.ends_with("/links") {
+        if let Some(link) = &mut q.link_key {
+            if link.ends_with("_EXECUTE_QUERY") {
+                link.truncate(link.len() - "_EXECUTE_QUERY".len());
+            }
+        }
+    }
     if path.ends_with("/links") && q.link_key.as_deref().is_none_or(str::is_empty) {
         return Err(bad);
     }
@@ -436,8 +581,10 @@ fn query_range(
     from: i64,
     to: i64,
 ) -> anyhow::Result<Value> {
-    let services = path.ends_with("/serviceMap");
-    let map = services || path.ends_with("/serverMap") || path.ends_with("/links");
+    let details = q.trace_view || (q.filter.is_some() && path.ends_with("/serverMap"));
+    let services = details || path.ends_with("/serviceMap");
+    let link_query = path.contains("/getLink");
+    let map = link_query || services || path.ends_with("/serverMap") || path.ends_with("/links");
     let target = q.node_key.as_deref().unwrap_or(&key);
     // TimeWindowDownSampler uses fixed minute bands.
     let step = 60000
@@ -448,12 +595,17 @@ fn query_range(
             43200001..=86400000 => 20,
             _ => 30,
         };
+    let step = if path.ends_with("applicationData") {
+        inspector::window(to - from, 10000)
+    } else {
+        step
+    };
     let base = from / step * step;
     let times: Vec<_> = (base..=to).step_by(step as usize).collect();
     let n = times.len();
     let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
     let mut links: BTreeMap<(String, String), LinkStats> = BTreeMap::new();
-    let time_column = if q.trace_view {
+    let time_column = if q.trace_view || path.ends_with("applicationData") {
         "s.start_ns/1000000"
     } else {
         "s.accepted_ms"
@@ -465,7 +617,9 @@ fn query_range(
     };
     let mut stmt = c.prepare(&format!("SELECT s.application,s.service,coalesce(json_extract(s.payload,'$.application_service_type'),0),
             coalesce(json_extract(s.session,'$[2]'),s.application),{time_column},s.duration_ns/1000000,s.error,s.trace_id,
-            p.application,coalesce(json_extract(p.payload,'$.application_service_type'),0),p.service,coalesce(json_extract(p.session,'$[2]'),p.application)
+            p.application,coalesce(json_extract(p.payload,'$.application_service_type'),0),p.service,coalesce(json_extract(p.session,'$[2]'),p.application),
+            CASE WHEN ?3 THEN s.payload END,s.parent_id,
+            CASE WHEN ?3 THEN (SELECT json_group_array(json(payload)) FROM chunks WHERE trace_id=s.trace_id AND span_id=s.span_id) END
             FROM web_spans s LEFT JOIN spans p ON ?3 AND p.trace_id=s.trace_id AND p.span_id=s.parent_id
             WHERE {time_column} BETWEEN ?1 AND ?2 AND (?3 OR s.application=?4)
             AND {trace_filter} AND (?6 IS NULL OR s.service=?6) ORDER BY {time_column} DESC"))?;
@@ -486,6 +640,7 @@ fn query_range(
     let mut fail = 0;
     let min = q.min_elapsed_time.unwrap_or(0);
     let max = q.max_elapsed_time.unwrap_or(10000);
+    let interval = ((max - min) / if min == 0 { 50 } else { 49 }).max(200);
     let mut complete = true;
     while let Some(r) = rows.next()? {
         let app: String = r.get(0)?;
@@ -520,25 +675,31 @@ fn query_range(
             let count = groups.entry(group).or_insert((dots.len(), 0));
             count.1 += 1;
             let trace: String = r.get(7)?;
-            let mut parts = trace.rsplitn(3, '^');
-            let seq = parts.next().and_then(|s| s.parse::<i64>().ok());
-            let start = parts.next().and_then(|s| s.parse::<i64>().ok());
-            if let (Some(seq), Some(start), Some(root)) = (seq, start, parts.next()) {
-                let next = ids.len();
-                let idx = *ids
-                    .entry((agent.clone(), root.to_owned(), start))
-                    .or_insert(next);
-                metadata[idx.to_string()] = json!([agent, root, start]);
+            // The ordinary index has no trace IDs. Filtered dots carry the complete ID.
+            let trace = if q.traces.is_some() {
+                trace
+            } else {
+                "EMPTY^0^0".to_owned()
+            };
+            if let Some(seq) = trace
+                .rsplit_once('^')
+                .and_then(|(_, s)| s.parse::<i64>().ok())
+            {
+                let next = ids.len() + 1;
+                let idx = *ids.entry((agent.clone(), trace.clone())).or_insert(next);
+                metadata[idx.to_string()] = json!([agent, trace, 0]);
                 dots.push(json!([t - from, ms, idx, seq, !error as u8, 0]));
             } else {
-                metadata["-1"] = json!([agent, "", 0]);
-                dots.push(json!([t - from, ms, -1, trace, !error as u8, 0]));
+                let next = ids.len() + 1;
+                let idx = *ids.entry((agent.clone(), String::new())).or_insert(next);
+                metadata[idx.to_string()] = json!([agent, "", 0]);
+                dots.push(json!([t - from, ms, idx, trace, !error as u8, 0]));
             }
             continue;
         }
         if path.ends_with("applicationData") {
             if ms >= min && ms < max {
-                let y = (ms - min) * 100 / (max - min);
+                let y = ((ms - min) / interval) + i64::from(min > 0 && ms > min);
                 let cell = cells
                     .entry(x)
                     .or_insert_with(BTreeMap::new)
@@ -563,6 +724,98 @@ fn query_range(
             .entry(agent.clone())
             .or_default()
             .add(x, ms, error);
+        if map {
+            let data: Value = serde_json::from_str(&r.get::<_, String>(12)?)?;
+            let chunks: Vec<Value> = serde_json::from_str(&r.get::<_, String>(14)?)?;
+            if r.get::<_, Option<String>>(13)?.is_none()
+                && data["accept_event"].is_object()
+                && data["accept_event"]["parent_info"].is_null()
+            {
+                let user = format!(
+                    "{}_{}^USER",
+                    id.trim_end_matches(&format!("^{}", kind(code))),
+                    kind(code)
+                );
+                let node=nodes.entry(user.clone()).or_insert_with(||Node{info:json!({"applicationName":"USER","serviceName":svc,"serviceType":"USER","serviceTypeCode":2,"nodeCategory":"UNDEFINED"}),..Default::default()});
+                node.stats.add(x, ms, error);
+                let edge = links.entry((user, id.clone())).or_default();
+                edge.total.add(x, ms, error);
+                if details {
+                    edge.source
+                        .entry(agent.clone())
+                        .or_default()
+                        .add(x, ms, error);
+                    edge.target
+                        .entry(agent.clone())
+                        .or_default()
+                        .add(x, ms, error);
+                }
+            }
+            for event in std::iter::once(&data)
+                .chain(&chunks)
+                .flat_map(|g| g["span_event"].as_array().into_iter().flatten())
+            {
+                let Some(msg) = event.pointer("/next_event/field/MessageEvent") else {
+                    continue;
+                };
+                let Some(name) = msg["destination_id"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let ty = event["service_type"].as_i64().unwrap_or_default();
+                if msg["next_span_id"]
+                    .as_i64()
+                    .is_some_and(|v| v != 0 && v != -1)
+                    && c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM spans WHERE trace_id=? AND span_id=?)",
+                        params![r.get::<_, String>(7)?, msg["next_span_id"].to_string()],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    continue;
+                }
+                let label = kind(ty).trim_end_matches("_EXECUTE_QUERY");
+                let dest = if services {
+                    format!("{svc}^{name}^{label}")
+                } else {
+                    format!("{name}^{label}")
+                };
+                let category = match ty {
+                    2000..=2999 => "DATABASE",
+                    8000..=8999 => "CACHE",
+                    _ => "UNKNOWN",
+                };
+                let node=nodes.entry(dest.clone()).or_insert_with(||Node{info:json!({"applicationName":name,"serviceName":svc,"serviceType":label,"serviceTypeCode":ty,"nodeCategory":category}),..Default::default()});
+                let elapsed = if details {
+                    0
+                } else {
+                    event["end_elapsed"].as_i64().unwrap_or_default().max(0)
+                };
+                let failed = !event["exception_info"].is_null();
+                node.stats.add(x, elapsed, failed);
+                if let Some(host) = msg["end_point"].as_str().filter(|v| !v.is_empty()) {
+                    node.agents
+                        .entry(host.into())
+                        .or_default()
+                        .add(x, elapsed, failed);
+                }
+                let edge = links.entry((id.clone(), dest)).or_default();
+                edge.total.add(x, elapsed, failed);
+                if details {
+                    if let Some(host) = msg["end_point"].as_str().filter(|v| !v.is_empty()) {
+                        edge.target
+                            .entry(host.into())
+                            .or_default()
+                            .add(x, elapsed, failed);
+                    }
+                }
+                if q.link_key.is_some() || details {
+                    edge.source
+                        .entry(agent.clone())
+                        .or_default()
+                        .add(x, elapsed, failed);
+                }
+            }
+        }
         if let Some(parent) = r.get::<_, Option<String>>(8)? {
             let source = if services {
                 format!("{}^{parent}^{}", r.get::<_, String>(10)?, kind(r.get(9)?))
@@ -571,7 +824,7 @@ fn query_range(
             };
             let link = links.entry((source, id)).or_default();
             link.total.add(x, ms, error);
-            if q.filter.is_some() || q.link_key.is_some() {
+            if details || q.filter.is_some() || q.link_key.is_some() {
                 link.source.entry(r.get(11)?).or_default().add(x, ms, error);
                 link.target.entry(agent).or_default().add(x, ms, error);
             }
@@ -589,18 +842,29 @@ fn query_range(
         );
     }
     if path.ends_with("applicationData") {
-        let columns: Vec<_> = cells
-            .into_iter()
-            .map(|(x, rows)| {
-                let list: Vec<_> = rows
-                    .into_iter()
-                    .map(|(y, [ok, err])| json!({"row":y,"elapsedTime":min+y*(max-min)/100,"successCount":ok,"failCount":err}))
+        let low = if min == 0 { interval } else { min };
+        let buckets: Vec<_> = (low..max).step_by(interval as usize).chain([max]).collect();
+        let columns: Vec<_> = times
+            .iter()
+            .enumerate()
+            .map(|(x, t)| {
+                let list: Vec<_> = buckets
+                    .iter()
+                    .enumerate()
+                    .map(|(y, bound)| {
+                        let [ok, err] = cells
+                            .get(&x)
+                            .and_then(|r| r.get(&(y as i64)))
+                            .copied()
+                            .unwrap_or_default();
+                        json!({"row":y,"elapsedTime":bound,"successCount":ok,"failCount":err})
+                    })
                     .collect();
-                json!({"column":x,"timestamp":times[x],"cellDataList":list})
+                json!({"column":n-x-1,"timestamp":t,"cellDataList":list})
             })
             .collect();
         return Ok(
-            json!({"size":{"width":n,"height":100},"summary":{"totalSuccessCount":success,"totalFailCount":fail},"heatmapData":columns}),
+            json!({"size":{"width":n,"height":buckets.len()},"summary":{"totalSuccessCount":success,"totalFailCount":fail},"heatmapData":columns}),
         );
     }
     if map {
@@ -610,6 +874,22 @@ fn query_range(
                 .and_then(|(a, b)| links.get(&(a.into(), b.into())))
                 .map(|s| s.view(n))
                 .unwrap_or_else(|| Stats::default().view(n));
+            if link_query {
+                if let Some(result) =
+                    histograms::view(path, link, &Node::default(), &mut summary, &times, step)
+                {
+                    return Ok(result);
+                }
+            }
+            summary.as_object_mut().unwrap().retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "histogram" | "responseStatistics" | "timeSeriesHistogram"
+                )
+            });
+            if link_query {
+                histograms::pairs(&mut summary["timeSeriesHistogram"], &times, false);
+            }
             summary["key"] = json!(link);
             summary["timestamp"] = json!(times);
             return Ok(summary);
@@ -644,8 +924,28 @@ fn query_range(
             .filter(|(k, _)| selected.contains(k))
             .map(|(k, v)| {
                 let mut view = v.view(k, n);
-                if q.filter.is_some() {
+                if q.filter.is_none() && !details {
+                    view.as_object_mut().unwrap().remove("timeSeriesHistogram");
+                }
+                if q.filter.is_some() || details {
                     add_agents(c, &mut view, v, n, q.service.as_deref())?;
+                }
+                if services {
+                    view["serviceKey"] = view["key"].clone();
+                    view["type"] = json!("app");
+                }
+                if details {
+                    if q.trace_view || v.info["nodeCategory"] != "SERVER" {
+                        host_groups(&mut view, c, q.service.as_deref())?;
+                    } else if v.info["nodeCategory"] == "SERVER" {
+                        statistics_state(&mut view);
+                        for agent in view["agents"].as_array_mut().unwrap() {
+                            agent["name"] = json!("");
+                        }
+                    }
+                    if q.trace_view {
+                        series_pairs(&mut view, &times);
+                    }
                 }
                 Ok(view)
             })
@@ -660,39 +960,129 @@ fn query_range(
             {
                 continue;
             }
-            let dest = &nodes[b].info;
+            let dest = if nodes[b].info["nodeCategory"] == "SERVER" {
+                &nodes[b].info
+            } else {
+                &nodes[a].info
+            };
             let mut edge = s.view(n);
             edge.as_object_mut().unwrap().remove("apdex");
-            edge.as_object_mut().unwrap().extend(json!({"key":link,"linkKey":link,"from":a,"to":b,"sourceInfo":nodes[a].info,"targetInfo":dest,
+            edge.as_object_mut().unwrap().extend(json!({"key":link,"linkKey":format!("{}~{}",nodes[a].node_key(a),nodes[b].node_key(b)),"serviceKey":format!("{}^{}~{}^{}",nodes[a].info["serviceName"].as_str().unwrap(),a,nodes[b].info["serviceName"].as_str().unwrap(),b),"from":a,"to":b,"sourceInfo":nodes[a].info,"targetInfo":nodes[b].info,
                     "filter":{"serviceName":dest["serviceName"],"applicationName":dest["applicationName"],"serviceTypeCode":dest["serviceTypeCode"],"serviceTypeName":dest["serviceType"]}}).as_object().unwrap().clone());
             for (name, k) in [("fromAgents", a), ("toAgents", b)] {
+                if nodes[k].info["nodeCategory"] != "SERVER" {
+                    continue;
+                }
                 edge[name] = json!(nodes[k]
                     .agents
                     .keys()
-                    .map(|id| json!({"id":id,"name":id}))
+                    .map(|id| json!({"id":id,"name":if details && !q.trace_view {""}else{id}}))
                     .collect::<Vec<_>>());
+            }
+            if q.filter.is_none() && !details {
+                edge.as_object_mut().unwrap().remove("timeSeriesHistogram");
+            }
+            if nodes[a].info["serviceType"] == "USER" {
+                edge["sourceInfo"]["applicationName"] = json!(a.rsplit('^').nth(1).unwrap_or(a));
+            }
+            if services {
+                edge["serviceKey"] = json!(link);
+                edge["type"] = json!("app");
+            }
+            if details {
+                if q.trace_view {
+                    series_pairs(&mut edge, &times);
+                }
+                edge.as_object_mut()
+                    .unwrap()
+                    .remove("targetTimeSeriesHistogram");
             }
             edges.push(edge);
         }
-        let fmt = |t| DateTime::from_timestamp_millis(t).unwrap().to_rfc3339();
-        return Ok(
-            json!({"applicationMapData":{"timestamp":times,"nodeDataArray":data,"linkDataArray":edges,"range":{"from":from,"to":to,"fromDateTime":fmt(from),"toDateTime":fmt(to)}}}),
-        );
+        edges.sort_by_key(|e| e["sourceInfo"]["serviceType"] != "USER");
+        let from = base;
+        let to = *times.last().unwrap();
+        let fmt = date;
+        let mut data = json!({"applicationMapData":{"nodeDataArray":data,"linkDataArray":edges,"range":{"from":from,"to":to,"fromDateTime":fmt(from),"toDateTime":fmt(to)}}});
+        if !q.trace_view {
+            data["applicationMapData"]["timestamp"] = json!(times);
+        }
+        return Ok(data);
     }
     let node = nodes.remove(target).unwrap_or_default();
     let mut v = node.stats.view(n);
     if path.ends_with("getApdexScore") {
         return Ok(v["apdex"].take());
     }
+    add_agents(c, &mut v, &node, n, q.service.as_deref())?;
+    if path.ends_with("/getResponseTimeHistogramDataV2")
+        && q.use_statistics_agent_state.unwrap_or(true)
+    {
+        statistics_state(&mut v);
+    }
+    if path.ends_with("/serverHistogramData") {
+        host_groups(&mut v, c, q.service.as_deref())?;
+    }
+    if let Some(view) = histograms::view(path, target, &node, &mut v, &times, step) {
+        return Ok(view);
+    }
     for field in ["apdex", "totalCount", "errorCount", "slowCount", "hasAlert"] {
         v.as_object_mut().unwrap().remove(field);
+    }
+    if !path.ends_with("getResponseTimeHistogramDataV2") {
+        host_groups(&mut v, c, q.service.as_deref())?;
     }
     v["timestamp"] = json!(times);
     v["currentServerTime"] = json!(now());
     v["instanceCount"] = json!(node.agents.len());
     v["instanceErrorCount"] = json!(node.error_count());
-    add_agents(c, &mut v, &node, n, q.service.as_deref())?;
     Ok(v)
+}
+fn statistics_state(v: &mut Value) {
+    for (id, server) in v["serverList"].as_object_mut().unwrap() {
+        let instance = &mut server["instanceList"][id.as_str()];
+        instance["agentName"] = json!("");
+        instance["status"] = json!({"code":-1,"desc":"Unknown"});
+    }
+}
+fn series_pairs(v: &mut Value, times: &[i64]) {
+    histograms::pairs(&mut v["timeSeriesHistogram"], times, false);
+    for field in [
+        "agentTimeSeriesHistogram",
+        "sourceTimeSeriesHistogram",
+        "targetTimeSeriesHistogram",
+    ] {
+        if let Some(groups) = v.get_mut(field).and_then(Value::as_object_mut) {
+            for series in groups.values_mut() {
+                histograms::pairs(series, times, false);
+            }
+        }
+    }
+}
+fn host_groups(
+    v: &mut Value,
+    c: &rusqlite::Connection,
+    service: Option<&str>,
+) -> anyhow::Result<()> {
+    let agents = inspector::registry(c, &Params::new(), service)?;
+    let mut hosts = json!({});
+    if let Some(entries) = v["serverList"].as_object() {
+        for (key, value) in entries {
+            let host = agents
+                .iter()
+                .find(|a| a["agentId"] == *key)
+                .and_then(|a| a["hostName"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| key.rsplit_once(':').map_or(key.as_str(), |p| p.0));
+            if hosts[host].is_null() {
+                hosts[host] = value.clone();
+                hosts[host]["name"] = json!(host);
+            }
+            hosts[host]["instanceList"][key] = value["instanceList"][key].clone();
+        }
+    }
+    v["serverList"] = hosts;
+    Ok(())
 }
 fn add_agents(
     c: &rusqlite::Connection,
@@ -722,11 +1112,14 @@ fn add_agents(
         let agent = registry.iter().find(|a| a["agentId"] == *id);
         let status = agent
             .map(|a| a["state"].clone())
-            .unwrap_or_else(|| json!({"code":0,"desc":"UNKNOWN"}));
+            .unwrap_or_else(|| json!({"code":-1,"desc":"Unknown"}));
         v["serverList"][id] = json!({"name":id,"status":null,"linkList":[],
-            "instanceList":{(id.clone()):{"name":id,"agentName":id,"hasInspector":agent.is_some(),
-                "serviceType":node.info["serviceType"],"status":status}}});
+            "instanceList":{(id.clone()):{"name":id,"agentName":agent.map(|a| &a["agentName"]),"hasInspector":agent.is_some(),
+                "serviceType":kind(node.info["serviceTypeCode"].as_i64().unwrap_or_default()),"status":status}}});
     }
     Ok(())
 }
 pub use alarm::start_monitor;
+
+#[cfg(test)]
+pub(crate) use alarm::check_due;

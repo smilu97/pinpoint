@@ -1,0 +1,149 @@
+[
+  {
+    "value": "APPLICATION_RESPONSE",
+    "label": "Application Response",
+    "category": "APM",
+    "filterKeys": [],
+    "metrics": [
+      {
+        "value": "slow_count",
+        "label": "Slow Count",
+        "allowedAggregations": [
+          "SUM"
+        ]
+      },
+      {
+        "value": "slow_rate",
+        "label": "Slow Rate (%)"
+      },
+      {
+        "value": "error_count",
+        "label": "Error Count",
+        "allowedAggregations": [
+          "SUM"
+        ]
+      },
+      {
+        "value": "error_rate",
+        "label": "Error Rate (%)"
+      },
+      {
+        "value": "total_count",
+        "label": "Total Count",
+        "allowedAggregations": [
+          "SUM"
+        ]
+      },
+      {
+        "value": "apdex_score",
+        "label": "Apdex Score"
+      }
+    ]
+  },
+  {
+    "value": "APPLICATION_OUT_CALL",
+    "label": "Calls To Another Application",
+    "category": "APM",
+    "filterKeys": [
+      "callee",
+      "callee_host"
+    ],
+    "metrics": [
+      {
+        "value": "slow_count",
+        "label": "Slow Count",
+        "allowedAggregations": [
+          "SUM"
+        ]
+      },
+      {
+        "value": "slow_rate",
+        "label": "Slow Rate (%)"
+      },
+      {
+        "value": "error_count",
+        "label": "Error Count",
+        "allowedAggregations": [
+          "SUM"
+        ]
+      },
+      {
+        "value": "error_rate",
+        "label": "Error Rate (%)"
+      },
+      {
+        "value": "total_count",
+        "label": "Total Count",
+        "allowedAggregations": [
+          "SUM"
+        ]
+      }
+    ]
+  },
+  {
+    "value": "AGENT_STAT",
+    "label": "Agent Stat",
+    "category": "APM",
+    "filterKeys": [],
+    "metrics": [
+      {
+        "value": "heap_usage_rate",
+        "label": "Heap Usage Rate (%)",
+        "allowedAggregations": [
+          "AVG",
+          "MIN",
+          "MAX"
+        ]
+      },
+      {
+        "value": "jvm_cpu_usage_rate",
+        "label": "JVM CPU Usage Rate (%)",
+        "allowedAggregations": [
+          "AVG",
+          "MIN",
+          "MAX"
+        ]
+      },
+      {
+        "value": "system_cpu_usage_rate",
+        "label": "System CPU Usage Rate (%)",
+        "allowedAggregations": [
+          "AVG",
+          "MIN",
+          "MAX"
+        ]
+      },
+      {
+        "value": "file_descriptor_count",
+        "label": "Open File Descriptor Count",
+        "allowedAggregations": [
+          "AVG",
+          "MIN",
+          "MAX"
+        ]
+      },
+      {
+        "value": "datasource_connection_usage_rate",
+        "label": "Connection Pool Usage Rate (%)",
+        "allowedAggregations": [
+          "AVG",
+          "MIN",
+          "MAX"
+        ]
+      }
+    ]
+  },
+  {
+    "value": "AGENT_EVENT",
+    "label": "Agent Event",
+    "category": "APM",
+    "filterKeys": [],
+    "metrics": [
+      {
+        "value": "deadlock_count",
+        "label": "Deadlock Detected",
+        "trigger": "NEW_GROUP"
+      }
+    ]
+  }
+]

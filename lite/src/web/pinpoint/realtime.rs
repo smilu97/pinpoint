@@ -3,6 +3,7 @@ use crate::native::v1::{p_cmd_request::Command, PCmdActiveThreadDump, PCmdActive
 use axum::extract::ws::{Message, WebSocketUpgrade};
 pub fn routes() -> Router<Db> {
     Router::new()
+        .route("/api/command/echo", get(dump))
         .route("/api/agent/activeThread", get(socket))
         .route("/api/agent/activeThreadDump", get(dump))
         .route("/api/agent/activeThreadLightDump", get(dump))
@@ -12,11 +13,31 @@ async fn dump(
     OriginalUri(uri): OriginalUri,
     headers: axum::http::HeaderMap,
     Query(q): Query<Params>,
-) -> Api {
+) -> Result<axum::response::Response, StatusCode> {
     let service = service_header(&headers)?;
     let bad = StatusCode::BAD_REQUEST;
     let app = param(&q, "applicationName").ok_or(bad)?;
     let id = param(&q, "agentId").ok_or(bad)?;
+    if uri.path().ends_with("/echo") {
+        let message = param(&q, "message").ok_or(bad)?.to_owned();
+        let start = param(&q, "startTimeStamp").and_then(timestamp).ok_or(bad)?;
+        let result = db
+            .commands
+            .request(
+                app,
+                id,
+                service.as_deref(),
+                Some(start),
+                Command::CommandEcho(crate::native::v1::PCmdEcho { message }),
+            )
+            .await
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(result
+            .as_str()
+            .ok_or(StatusCode::BAD_GATEWAY)?
+            .to_owned()
+            .into_response());
+    }
     let limit = param(&q, "limit")
         .unwrap_or("-1")
         .parse()
@@ -48,7 +69,7 @@ async fn dump(
     db.commands
         .dump(app, id, service.as_deref(), command)
         .await
-        .map(Json)
+        .map(|v| Json(v).into_response())
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 async fn socket(State(db): State<Db>, ws: WebSocketUpgrade) -> impl IntoResponse {

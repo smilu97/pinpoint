@@ -10,6 +10,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 struct Peer {
+    remote: Option<std::net::SocketAddr>,
     agent: Agent,
     tx: mpsc::Sender<Result<PCmdRequest, Status>>,
     support: Vec<i32>,
@@ -24,6 +25,14 @@ pub struct CommandHub {
     sequence: AtomicI32,
 }
 impl CommandHub {
+    pub fn connections(&self, service: &str, app: &str, id: &str, start: i64) -> Vec<Value> {
+        self.peers.lock().unwrap().values().filter_map(|p|{
+            let a=&p.agent;
+            let ts=serde_json::from_str::<Value>(&a.session).ok()?[3].as_str()?.parse::<i64>().ok()?;
+            if a.application!=app || a.service!=service || (!id.is_empty() && id!=a.id) || (start>=0 && ts!=start){return None;}
+            Some(json!({"remoteAddress":p.remote,"clusterKey":{"serviceName":service,"applicationName":app,"agentId":a.id,"startTimestamp":ts},"availableCheckConnectionState":p.support.contains(&710),"checkConnectionStatusResult":null}))
+        }).collect()
+    }
     fn next(&self) -> i32 {
         self.sequence.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -67,13 +76,28 @@ impl CommandHub {
         service: Option<&str>,
         command: Command,
     ) -> Option<Value> {
+        self.request(app, id, service, None, command).await
+    }
+    pub async fn request(
+        &self,
+        app: &str,
+        id: &str,
+        service: Option<&str>,
+        start: Option<i64>,
+        command: Command,
+    ) -> Option<Value> {
         let (key, tx) = self
             .peers
             .lock()
             .unwrap()
             .iter()
             .find(|(_, p)| {
-                p.agent.id == id
+                start.is_none_or(|ts| {
+                    serde_json::from_str::<Value>(&p.agent.session)
+                        .ok()
+                        .and_then(|a| a[3].as_str()?.parse::<i64>().ok())
+                        == Some(ts)
+                }) && p.agent.id == id
                     && p.agent.application == app
                     && service.is_none_or(|s| s == p.agent.service)
             })
@@ -161,11 +185,13 @@ impl profiler_command_service_server::ProfilerCommandService for Db {
             .split(';')
             .filter_map(|s| s.parse::<i32>().ok())
             .collect();
+        let remote = req.remote_addr();
         let mut stream = req.into_inner();
         let (tx, rx) = mpsc::channel(16);
         hub.peers.lock().unwrap().insert(
             key.clone(),
             Peer {
+                remote,
                 agent,
                 tx: tx.clone(),
                 support,

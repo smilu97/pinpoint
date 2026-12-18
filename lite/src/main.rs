@@ -1,3 +1,4 @@
+mod collector;
 mod db;
 mod native;
 mod otlp;
@@ -60,7 +61,11 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "data/pinpoint.db".into())
             .into(),
     )?;
-    let addr = |port| SocketAddr::new(host, port);
+    let offset: u16 = env::var("PINPOINT_PORT_OFFSET")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    ensure!(offset <= u16::MAX - 9993, "port offset too large");
+    let addr = |port: u16| SocketAddr::new(host, port + offset);
     let agent_listener = tokio::net::TcpListener::bind(addr(9991)).await?;
     db.disconnect_agents(false).await?;
     let cleanup = db.clone();
@@ -73,18 +78,38 @@ async fn main() -> Result<()> {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
-    let api = web::router().with_state(db.clone());
+    let api = web::configured(web::router())?.with_state(db.clone());
     let ingest = otlp::http()
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(RequestDecompressionLayer::new())
+        .layer(axum::middleware::from_fn_with_state(
+            db.clone(),
+            collector::Collector::http_gate,
+        ))
         .with_state(db.clone());
     eprintln!(
-        "Pinpoint Lite http://{} | OTLP 4317/4318 | Pinpoint 9991/9992/9993",
-        addr(8080)
+        "Pinpoint Lite http://{} | OTLP {}/{} | Pinpoint {}/{}/{}",
+        addr(8080),
+        addr(4317).port(),
+        addr(4318).port(),
+        addr(9991).port(),
+        addr(9992).port(),
+        addr(9993).port()
     );
-    let grpc = async {
-        tokio::try_join!(
-            Server::builder()
+    let stat = db
+        .collector
+        .incoming("stat", tokio::net::TcpListener::bind(addr(9992)).await?)?;
+    let span = db
+        .collector
+        .incoming("span", tokio::net::TcpListener::bind(addr(9993)).await?)?;
+    let agent = db.collector.incoming("agent", agent_listener)?;
+    let otlp = db
+        .collector
+        .incoming("otlp", tokio::net::TcpListener::bind(addr(4317)).await?)?;
+    let grpc =
+        async {
+            tokio::try_join!(
+            Server::builder().layer(tonic::service::interceptor(db.collector.gate()))
                 .add_service(AgentServer::new(db.clone()).accept_compressed(Gzip))
                 .add_service(MetadataServer::new(db.clone()).accept_compressed(Gzip))
                 .add_service(
@@ -93,23 +118,21 @@ async fn main() -> Result<()> {
                     )
                     .accept_compressed(Gzip)
                 )
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
-                    agent_listener
-                )),
-            Server::builder()
+                .serve_with_incoming(agent),
+            Server::builder().layer(tonic::service::interceptor(db.collector.gate()))
                 .add_service(StatServer::new(db.clone()).accept_compressed(Gzip))
-                .serve(addr(9992)),
-            Server::builder()
+                .serve_with_incoming(stat),
+            Server::builder().layer(tonic::service::interceptor(db.collector.gate()))
                 .add_service(SpanServer::new(db.clone()).accept_compressed(Gzip))
-                .serve(addr(9993)),
-            Server::builder()
+                .serve_with_incoming(span),
+            Server::builder().layer(tonic::service::interceptor(db.collector.gate()))
                 .add_service(TraceServiceServer::new(db.clone()).accept_compressed(Gzip))
                 .add_service(MetricsServiceServer::new(db.clone()).accept_compressed(Gzip))
                 .add_service(LogsServiceServer::new(db.clone()).accept_compressed(Gzip))
-                .serve(addr(4317))
+                .serve_with_incoming(otlp)
         )?;
-        Ok::<_, anyhow::Error>(())
-    };
+            Ok::<_, anyhow::Error>(())
+        };
     tokio::select! {
         result=async {tokio::try_join!(serve(addr(8080), api), serve(addr(4318), ingest), grpc)}=>{result?;},
         result=shutdown()=>result?,

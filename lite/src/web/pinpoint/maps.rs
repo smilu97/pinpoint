@@ -29,12 +29,6 @@ pub(super) fn services(c: &Connection, mut q: Search, from: i64, to: i64) -> any
         }
         let mut app = node.clone();
         app["type"] = json!("app");
-        app["nodeKey"] = json!(format!(
-            "{}^{}",
-            app["applicationName"].as_str().unwrap(),
-            app["serviceType"].as_str().unwrap()
-        ));
-        app["serviceKey"] = app["key"].clone();
         let svc = node["serviceName"].as_str().unwrap();
         if svc == service {
             result.push(app)
@@ -135,9 +129,16 @@ pub(super) fn filtered(
         .into_iter()
         .flatten()
     {
-        let key = node["key"].as_str().unwrap();
+        if node["nodeCategory"] != "SERVER" {
+            continue;
+        }
+        let key = node["nodeKey"].as_str().unwrap();
         q.node_key = Some(key.to_owned());
-        scatter[key] = query_range(c, &q, "/getScatterData", key.into(), from, to)?;
+        let mut result = query_range(c, &q, "/getScatterData", key.into(), from, to)?;
+        let fields = result.as_object_mut().unwrap();
+        fields.remove("currentServerTime");
+        fields.remove("complete");
+        scatter[key] = result;
     }
     v["applicationScatterData"] = scatter;
     v["lastFetchedTimestamp"] = json!(last);

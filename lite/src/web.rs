@@ -70,7 +70,10 @@ async fn aggregate(State(db): State<Db>, Query(f): Query<Filter>) -> Api {
         .map_err(unavailable)?;
     Ok(Json(Value::Array(rows)))
 }
+pub(crate) mod login;
+mod logs;
 mod pinpoint;
+pub(crate) use login::configured;
 
 async fn api_errors(
     req: axum::extract::Request,
@@ -87,7 +90,11 @@ async fn api_errors(
             .unwrap_or_default();
         origin != format!("http://{host}") && origin != format!("https://{host}")
     });
-    let mut result = if cross_site && uri.path().starts_with("/api") {
+    let mut result = if cross_site
+        && (uri.path().starts_with("/api")
+            || uri.path().starts_with("/admin/")
+            || matches!(uri.path(), "/login" | "/logout"))
+    {
         StatusCode::FORBIDDEN.into_response()
     } else {
         next.run(req).await
@@ -133,8 +140,26 @@ async fn frontend(uri: axum::http::Uri) -> Result<impl IntoResponse, StatusCode>
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(([(header::CONTENT_TYPE, mime)], data))
 }
+// Upstream ErrorMockController exercises client handling of malformed responses.
+async fn header_error() -> impl IntoResponse {
+    (
+        StatusCode::BAD_REQUEST,
+        axum::response::Html(
+            "<h1>HTTP Status 400 – Bad Request</h1><p>Request header is too large</p>",
+        ),
+    )
+}
+async fn incomplete_json() -> impl IntoResponse {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        [(header::CONTENT_TYPE, "text/json;charset=UTF-8")],
+        r#"[{"index":0,"about":"incomplete"#,
+    )
+}
 pub fn router() -> Router<Db> {
     pinpoint::routes()
+        .merge(logs::routes())
+        .merge(crate::collector::routes())
         .fallback(get(frontend))
         .route("/api/traces", get(traces))
         .route("/api/traces/:id", get(trace))
@@ -150,6 +175,15 @@ pub fn router() -> Router<Db> {
                     .map_err(unavailable)
             }),
         )
+        .route(
+            "/api/errorTest/basicJsonError",
+            get(|| async { StatusCode::BAD_REQUEST }),
+        )
         .layer(axum::middleware::from_fn(api_errors))
+        .route("/api/errorTest/400requestHeader", get(header_error))
+        .route("/api/errorTest/unterminatedJson", get(incomplete_json))
 }
 pub use pinpoint::start_monitor;
+
+#[cfg(test)]
+pub(crate) use pinpoint::check_due;

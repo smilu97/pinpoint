@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+base64 = "0.22"
+bcrypt = "0.16"
+jsonwebtoken = { version="9", default-features=false }
 anyhow = "1"
 axum = { version = "0.7", features = ["ws", "multipart"] }
 chrono = { version = "0.4.46", default-features = false, features = ["std"] }

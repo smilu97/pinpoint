@@ -138,7 +138,7 @@ def stop(*_):
 signal.signal(signal.SIGTERM, stop)
 try:
     start("collector", "../target/release/pinpoint-lite",
-          PINPOINT_DB=".runtime/demo.db", PINPOINT_DAYS="1", PINPOINT_BIND="127.0.0.1")
+          PINPOINT_URI_FROM_SPANS="true", PINPOINT_DB=".runtime/demo.db", PINPOINT_DAYS="1", PINPOINT_BIND="127.0.0.1")
     for port in (8080, 9991, 9992, 9993):
         wait_for(port)
     setup_dashboard()

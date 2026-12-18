@@ -12,6 +12,7 @@ use tokio::sync::Semaphore;
 #[derive(Clone)]
 pub struct Db {
     pub commands: Arc<crate::native::CommandHub>,
+    pub collector: Arc<crate::collector::Collector>,
     path: Arc<PathBuf>,
     writer: Arc<Mutex<Connection>>,
     pending: Arc<Semaphore>,
@@ -86,6 +87,7 @@ impl Db {
         Ok(Self {
             path: Arc::new(path),
             commands: Default::default(),
+            collector: Default::default(),
             writer: Arc::new(Mutex::new(conn)),
             pending: Arc::new(Semaphore::new(8)),
             readers: Arc::new(Semaphore::new(3)),
@@ -138,6 +140,10 @@ impl Db {
     }
 
     pub async fn expire(&self, days: u32) -> Result<()> {
+        self.write(|c|{
+            c.execute("INSERT OR IGNORE INTO agent_counts SELECT (unixepoch()/86400-1)*86400000,count(DISTINCT json_extract(session,'$[2]')) FROM agent_events WHERE time_ns/1000000000 BETWEEN (unixepoch()/86400-1)*86400 AND unixepoch()/86400*86400-1 AND code=10100 HAVING count(*)>0",[])?;
+            Ok(())
+        }).await?;
         let cutoff = now_ns().saturating_sub(i64::from(days) * 86_400_000_000_000);
         for (table, column) in [
             ("spans", "start_ns"),

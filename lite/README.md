@@ -25,9 +25,16 @@ For a local checkout workflow with six instrumented services and automatic HTTP 
 | PINPOINT_DB | data/pinpoint.db | Dedicated SQLite file relative to the working directory |
 | PINPOINT_DAYS | 7 | Event-time retention in days, 1 through 36500 |
 | PINPOINT_SERVICE_MAP | false | Set to true to default to Service Map in place of Server Map |
-| PINPOINT_ADMIN_PASSWORD | unset | Enables the two admin deletion endpoints when set to a non-empty password |
+| PINPOINT_PORT_OFFSET | 0 | Add the same nonnegative offset to all six ports, up to 55542 |
+| PINPOINT_URI_FROM_SPANS | false | Fill missing URI histograms from sampled spans. The demo enables this. |
+| PINPOINT_ADMIN_PASSWORD | unset | Enable web admin inventory and removal for the original admin password parameter |
+| PINPOINT_LOGIN_USERS | unset | JSON map from login names to objects containing a bcrypt hash in `hash` and an optional boolean `admin` |
+| PINPOINT_JWT_SECRET | unset | Required when login is enabled. Use at least 32 random bytes of secret material. |
+| WEB_SECURITY_AUTH_JWT_COOKIE_SECURE | false | Mark the one-hour pinpointJwt cookie Secure when behind HTTPS |
 
-Use trusted local clients. All listeners are plaintext and unauthenticated. Anyone with access can read or submit telemetry, request thread dumps and change user, dashboard and alarm settings. Only admin deletions check the password. The stock client sends this password in a query string, so avoid URL logging. Keep channel credentials out of settings, which are stored as plaintext. Payloads can include SQL, exception messages, process arguments and request attributes. Filter sensitive fields before export and restrict access to the data directory. SQLite reuses space freed by retention. Agent and method metadata and service names persist independently of telemetry expiration.
+Keep the listeners on loopback. By default the web API has no login. Login protects the web listener except public paths and the login form. The user directory edited in the UI does not grant login access. Set PINPOINT_LOGIN_USERS through a private environment and restart to change the accounts. Only logged-in administrators can use /admin/isEnable, /admin/enableAccess and /admin/disableAccess. Disabling access rejects new collector RPCs and HTTP ingest requests. Existing streams can continue. The stock admin client uses a password in the query string, so avoid URL logging. All ingest listeners remain plaintext and unauthenticated. Anyone with access to an unprotected web instance can read telemetry, request thread dumps and change users, dashboards and alarms.
+
+Keep channel credentials out of settings, which are stored as plaintext. Payloads can include SQL, exception messages, process arguments and request attributes. Filter sensitive fields before export and restrict access to the data directory. SQLite reuses space freed by retention. Agent and method metadata and service names persist independently of telemetry expiration.
 
 ## Notifications
 
@@ -68,16 +75,22 @@ EOF
 curl -fsS 'http://127.0.0.1:8080/api/traces?service=demo'
 ```
 
+### Host data and logs
+
+The HTTP ingest port also accepts Telegraf JSON batches at /telegraf with a hostGroupName header and OTLP metric exports at /opentelemetry. Telegraf records use epoch seconds, a tags.host value and numeric fields. Query host groups and measurements through /api/systemMetric/hostGroup.
+
+For OTLP logs use service.name, host.name and log.file.name or log.file.path. On the web port, GET /log/hostGroups lists services and GET /log/hostGroups/{group} lists hosts and files. Subscribe to GET /log/hostGroups/{group}/tail for new tail-batch events. The stream accepts hostNames and fileNames filters. Read earlier entries with /api/logs.
+
 ## Pinpoint Web API compatibility
 
-The compatibility target is the unmodified v4.0.1 React client. The route test checks all 69 unique paths declared under LOCAL_API_PATH in EndPoints.ts. It checks registration only. The integration tests exercise selected requests, persistence, rule evaluation and live gRPC commands. The wider Java API and exact response equivalence remain unverified.
+The compatibility target is the unmodified v4.0.1 React client. The route test checks all 69 unique paths declared under LOCAL_API_PATH in EndPoints.ts. It checks registration only. The integration tests exercise selected requests, persistence, rule evaluation and live gRPC commands. See the [controller and RPC inventory](parity/INVENTORY.md), [live replay](parity/README.md) and [per-request results](parity/RESULTS.md) for coverage and remaining differences.
 
 | Screen | SQLite and collector behavior |
 | --- | --- |
 | Server Map and Service Map | Application discovery, caller and callee links, filtered traces, node and link histograms, Apdex, heatmap and scatter selection |
 | Transactions | Metadata, call tree, flame graph, trace maps and linked trace requests, SQL and MongoDB parameter display |
 | Inspector | Agent registration, status timeline, runtime information, application and agent charts, live counts and thread dumps when supported by the agent |
-| URL Statistic | Native URI histograms when available. Falls back to sampled spans for missing or unclassified URIs |
+| URL Statistic | Native URI histograms. The demo derives missing URL statistics from sampled spans and can undercount unsampled requests |
 | Error Analysis | Grouping, charts and trace lookup from failed spans and associated native exception records |
 | OpenTelemetry Metric | Metric and label discovery, time series, saved dashboards by service and application |
 | Infrastructure | Host groups from service names, hosts from registered agents, CPU, heap, thread and descriptor charts from native stats |
@@ -95,7 +108,7 @@ After the UI build, set JAVA_HOME for Maven (JDK 21), JAVA_8_HOME, JAVA_11_HOME 
 
 ### Differences to consider
 
-- The comparison covers selected inputs. It does not start a production Java cluster with HBase or Pinot. Map queries cover two days and links depend on recorded parent spans. Uninstrumented calls and unknown service type labels can be missing. Native scatter uses collector arrival time, with span start time for OTLP and older data. Incomplete traces, plugin-specific annotations and exception formatting may differ.
+- The live comparison covers selected inputs on isolated Java services including HBase and Pinot. The fast Java test suite runs separately. Map queries cover two days and links depend on recorded parent spans. Uninstrumented calls and unknown service type labels can be missing. Native scatter uses collector arrival time, with span start time for OTLP and older data. Incomplete traces, plugin-specific annotations and exception formatting may differ.
 - SQLite retains registration and stream events. A collector restart records interrupted streams at detection time. History before the schema upgrade cannot be reconstructed. Agent freshness uses a 90-second timeout when no terminal event exists. Host metrics depend on exported data. Distributed rollups and all metric combinations have not been compared.
 - Unsupported alarm conditions can produce CHECK_FAILED. SMTP renders escaped HTML text. The Java branded mail template and carrier-specific SMS integrations are outside these tests.
 - The settings and metadata tables persist beyond telemetry expiration. Protect the SQLite file and its WAL. Keep the listeners on loopback.

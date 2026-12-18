@@ -89,7 +89,7 @@ public class Reference {
         when(records.getEndTime()).thenReturn(113L);
         when(records.getApplicationName()).thenReturn("agent");
         List<Record> rows = List.of(
-                record(1, -1, 100, 3, ""), record(2, 1, 101, 2, ""),
+                record(1, 0, 100, 3, ""), record(2, 1, 101, 2, ""),
                 record(3, 2, align.getStartTimeNanos() / 1000000, 4, "ASYNC"));
         when(records.getRecordList()).thenReturn(rows);
         out.putPOJO("viewer", new TraceViewerData(records).getTraceEvents());
@@ -140,7 +140,7 @@ public class Reference {
         when(r.getParentId()).thenReturn(parent);
         when(r.getApplicationName()).thenReturn("agent");
         when(r.getApiType()).thenReturn(type);
-        when(r.getTitle()).thenReturn("API 0");
+        when(r.getTitle()).thenReturn("API-METADATA-NOT-FOUND");
         when(r.getBegin()).thenReturn(begin);
         when(r.getElapsed()).thenReturn(elapsed);
         return r;

@@ -1,5 +1,6 @@
 PRAGMA journal_mode=WAL;
 BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS agent_counts(day INTEGER PRIMARY KEY, agents INTEGER NOT NULL);
 PRAGMA application_id=0x50504C54;
 CREATE TABLE IF NOT EXISTS spans(
     trace_id TEXT NOT NULL, span_id TEXT NOT NULL, parent_id TEXT,

@@ -8,6 +8,28 @@ fn main() {
         entries,
     )
     .unwrap();
+    let service_types =
+        "../commons/src/main/java/com/navercorp/pinpoint/common/trace/ServiceType.java";
+    println!("cargo:rerun-if-changed={service_types}");
+    let mut types = String::from("&[");
+    for line in std::fs::read_to_string(service_types).unwrap().lines() {
+        if let Some((_, entry)) = line.split_once("<tr><td>") {
+            if let Some((number, tail)) = entry.split_once("</td><td>") {
+                let label = tail.split('<').next().unwrap().trim();
+                if let Ok(code) = number.parse::<i64>() {
+                    if !label.is_empty() {
+                        types.push_str(&format!("({code},{label:?}),"));
+                    }
+                }
+            }
+        }
+    }
+    types.push(']');
+    std::fs::write(
+        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("types.rs"),
+        types,
+    )
+    .unwrap();
     tonic_build::configure()
         .type_attribute(".", "#[derive(serde::Serialize)]")
         .compile_protos(

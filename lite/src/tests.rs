@@ -287,10 +287,10 @@ async fn stock_react_server_map_to_call_tree() {
     assert_eq!(h["agentHistogram"]["agent"]["Error"], 1);
     assert_eq!(h["instanceErrorCount"], 1);
     let dots=get(&db,"/api/getScatterData?application=front&serviceTypeName=NODE&from=19700101T000000.050Z&to=1000&limit=100&xGroupUnit=10&yGroupUnit=5").await;
-    assert_eq!(dots["scatter"]["dotList"], json!([[60, 12, 0, 7, 0, 1]]));
+    assert_eq!(dots["scatter"]["dotList"], json!([[60, 12, 1, 0, 0, 1]]));
     assert_eq!(
-        dots["scatter"]["metadata"]["0"],
-        json!(["agent", "agent", 20])
+        dots["scatter"]["metadata"]["1"],
+        json!(["agent", "EMPTY^0^0", 0])
     );
     let drag=get(&db,"/api/heatmap/drag?application=front&serviceTypeName=NODE&x1=50&x2=120&y1=0&y2=30&dotStatus=false").await;
     assert_eq!(drag["metadata"][0]["traceId"], "agent^20^7");
@@ -381,7 +381,11 @@ async fn send(db: &Db, method: &str, url: &str, body: Value) -> Value {
         "{method} {url} {status} {}",
         String::from_utf8_lossy(&bytes)
     );
-    serde_json::from_slice(&bytes).unwrap()
+    if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
 }
 
 #[tokio::test]
@@ -448,10 +452,7 @@ async fn settings_and_rule_lifecycle() {
         json!({"serviceName":"shop"}),
     )
     .await;
-    assert_eq!(
-        get(&db, "/api/v2/services").await,
-        json!(["DEFAULT", "shop"])
-    );
+    assert_eq!(get(&db, "/api/v2/services").await, json!(["shop"]));
     send(
         &db,
         "DELETE",
@@ -471,6 +472,17 @@ async fn settings_and_rule_lifecycle() {
         "POST",
         "/api/userGroup",
         json!({"id":"team","userId":"demo"}),
+    )
+    .await;
+    assert_eq!(
+        get(&db, "/api/userGroup/member?userGroupId=team").await,
+        json!([])
+    );
+    send(
+        &db,
+        "POST",
+        "/api/userGroup/member",
+        json!({"userGroupId":"team","memberId":"demo"}),
     )
     .await;
     send(
@@ -515,7 +527,15 @@ async fn settings_and_rule_lifecycle() {
     })
     .await
     .unwrap();
-    let mut item = get(&db, "/api/alarm/template-presets").await[0]["rules"][0].clone();
+    let presets = get(&db, "/api/alarm/template-presets").await;
+    let mut item = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["rules"].as_array().unwrap())
+        .find(|r| r["conditions"]["metric"] == "error_rate")
+        .unwrap()
+        .clone();
     item["filters"] = json!([{"key":"uri","op":"CONTAINS","value":"check"},{"key":"uri","op":"NEQ","value":"/quote"}]);
     let mut template = send(
         &db,
@@ -531,6 +551,10 @@ async fn settings_and_rule_lifecycle() {
     let rules = send(&db, "POST", &apply, json!(null)).await;
     let id = rules[0]["id"].as_i64().unwrap();
     let rule = format!("/api/alarm/rule/{id}");
+    assert_eq!(get(&db, &format!("{rule}/state")).await["status"], "NORMAL");
+    db.write(|tx| web::check_due(tx, db::now_ns() / 1000000 + 1100))
+        .await
+        .unwrap();
     assert_eq!(get(&db, &format!("{rule}/state")).await["status"], "FIRING");
     let channel = send(
         &db,
@@ -539,7 +563,7 @@ async fn settings_and_rule_lifecycle() {
         json!({"channelName":"local","methodType":"EMAIL","destination":"team"}),
     )
     .await;
-    let links = format!("/api/alarm/channel/rule/{id}");
+    let links = format!("/api/alarm/channel/template/{}", template["id"]);
     send(
         &db,
         "POST",
@@ -641,11 +665,29 @@ async fn metrics_statistics_filters_and_services() {
     let scatter = &filtered["applicationScatterData"]["Orders^GO"]["scatter"];
     let dot = &scatter["dotList"][0];
     let meta = &scatter["metadata"][dot[2].to_string()];
-    // TransactionListByFilterMapFetcher reconstructs this ID before posting it.
-    assert_eq!(
-        format!("{}^{}^{}", meta[1].as_str().unwrap(), meta[2], dot[3]),
-        "agent^100^2"
+    assert_eq!(meta[1], "agent^100^2");
+    let id = format!("{}^{}^{}", meta[1].as_str().unwrap(), meta[2], dot[3]);
+    let form = format!(
+        "I0={id}&T0={}&R0={}",
+        dot[0].as_i64().unwrap()
+            + filtered["applicationScatterData"]["Orders^GO"]["from"]
+                .as_i64()
+                .unwrap(),
+        dot[1]
     );
+    let response = web::router()
+        .with_state(db.clone())
+        .oneshot(
+            Request::post("/api/transactionmetadata")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rows: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(rows["metadata"][0]["traceId"], meta[1]);
     let wrong_type = get(
         &db,
         &format!("/api/servermap/filterServerMap?{args}&filter=%5B%7B%22st%22%3A%22NODE%22%7D%5D"),
@@ -899,4 +941,102 @@ async fn collector_disconnect_only_closes_open_streams_once() {
         .await
         .unwrap();
     assert_eq!(code, 10301);
+}
+
+#[tokio::test]
+async fn host_metric_and_tail_stream() {
+    use tokio_stream::StreamExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(tmp.path().join("test.db")).unwrap();
+    let body = json!({"metrics":[{"timestamp":100,"name":"cpu","tags":{"host":"box","cpu":"all"},"fields":{"usage":42}}]});
+    assert_eq!(
+        post(&db, "/telegraf", body.clone()).await,
+        StatusCode::BAD_REQUEST
+    );
+    let response = otlp::http()
+        .with_state(db.clone())
+        .oneshot(
+            Request::post("/telegraf")
+                .header("hostGroupName", "lab")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let query="/api/systemMetric/hostGroup/host/collectedMetricData?hostGroupName=lab&hostName=box&metricDefinitionId=cpu.usage&from=90000&to=110000";
+    assert_eq!(
+        get(&db, query).await["metricValueGroups"][0]["metricValues"][0]["values"],
+        json!([42.0])
+    );
+    let logs = |msg: &str| json!({"resourceLogs":[{"resource":{"attributes":[{"key":"host.name","value":{"stringValue":"box"}},{"key":"service.name","value":{"stringValue":"lab"}}]},"scopeLogs":[{"logRecords":[{"attributes":[{"key":"log.file.name","value":{"stringValue":"app.log"}}],"body":{"stringValue":msg}}]}]}]});
+    assert_eq!(post(&db, "/v1/logs", logs("old")).await, StatusCode::OK);
+    assert_eq!(
+        get(&db, "/log/hostGroups/lab").await,
+        json!({"files":["app.log"],"hosts":["box"]})
+    );
+    let response = web::router()
+        .with_state(db.clone())
+        .oneshot(
+            Request::get("/log/hostGroups/lab/tail?hostNames=box&fileNames=app.log")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    assert_eq!(post(&db, "/v1/logs", logs("new")).await, StatusCode::OK);
+    let bytes = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let event = std::str::from_utf8(&bytes).unwrap();
+    assert!(
+        event.contains("tail-batch")
+            && event.contains("lab:box:app.log")
+            && event.contains("new")
+            && !event.contains("old")
+    );
+}
+#[tokio::test]
+async fn collector_admin_and_live_sockets() {
+    use tokio_stream::StreamExt;
+    use tonic::service::Interceptor;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(tmp.path().join("test.db")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut incoming = db.collector.incoming("agent", listener).unwrap();
+    let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let socket = incoming.next().await.unwrap().unwrap();
+    assert_eq!(
+        get(&db, "/channelz/servers/agent").await["stats"]["sockets"],
+        json!([1])
+    );
+    drop(socket);
+    assert_eq!(get(&db, "/channelz/sockets").await, json!([]));
+    let app = web::router().with_state(db.clone());
+    let req = || {
+        Request::get("/admin/disableAccess")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(req()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut gate = db.collector.gate();
+    assert!(gate.call(tonic::Request::new(())).is_ok());
+    assert_eq!(
+        app.layer(axum::Extension(web::login::Admin))
+            .oneshot(req())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(gate.call(tonic::Request::new(())).is_err());
 }

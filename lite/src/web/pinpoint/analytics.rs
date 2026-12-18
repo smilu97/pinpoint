@@ -8,10 +8,10 @@ pub fn routes() -> Router<Db> {
             "/api/errors/groups",
             get(|| async {
                 Json(json!([
-                    "errorClassName",
-                    "errorMessage",
-                    "uriTemplate",
-                    "stackTraceHash"
+                    "Error Message",
+                    "Error Class Name",
+                    "Stack Trace",
+                    "Path"
                 ]))
             }),
         )
@@ -176,14 +176,24 @@ fn report(
         .unwrap_or(100)
         .min(10000);
     let mut results = vec![];
-    let step = ((to - from) / 240).max(10000);
+    let step = super::inspector::window(to - from, 30000);
     let mut groups = if errors {
         BTreeMap::new()
     } else {
         uri_stats(c, q, service, from, to, step, path.ends_with("/chart"))?
     };
-    let group_by = param(q, "groupBy").unwrap_or("errorClassName");
-    if groups.is_empty() {
+    let keys = param(q, "groupBy")
+        .unwrap_or("errorClassName")
+        .replace("Error Class Name", "errorClassName")
+        .replace("Error Message", "errorMessage")
+        .replace("Stack Trace", "stackTraceHash")
+        .replace("Path", "uriTemplate");
+    let group_by = keys.as_str();
+    if groups.is_empty()
+        && (errors
+            || param(q, "type").is_none()
+            || std::env::var("PINPOINT_URI_FROM_SPANS").as_deref() == Ok("true"))
+    {
         let mut stmt = c.prepare("SELECT s.accepted_ms,s.name,s.duration_ns/1000000,s.error,s.trace_id,s.span_id,
         json_extract(s.session,'$[2]'),CASE WHEN ?1 THEN s.payload END,l.payload,
         CASE WHEN ?1 THEN (SELECT json_extract(m.payload,'$.string_value') FROM metadata m WHERE m.session=s.session AND m.kind='string' AND m.id=cast(json_extract(s.payload,'$.exception_info.int_value') AS TEXT)) END
@@ -257,14 +267,9 @@ fn report(
                 if param(q, "exceptionId").is_some_and(|id| detail["exceptionId"] != id) {
                     continue;
                 }
-                if [
-                    "errorClassName",
-                    "errorMessage",
-                    "uriTemplate",
-                    "stackTraceHash",
-                ]
-                .iter()
-                .any(|k| param(q, k).is_some_and(|v| detail[*k] != v))
+                if ["Error Message", "Error Class Name", "Stack Trace", "Path"]
+                    .iter()
+                    .any(|k| param(q, k).is_some_and(|v| detail[*k] != v))
                 {
                     continue;
                 }
@@ -284,7 +289,7 @@ fn report(
                     .collect::<Vec<_>>()
                     .join(",");
             }
-            if path.ends_with("/chart") {
+            if !errors && path.ends_with("/chart") {
                 key = String::new()
             }
             let group = groups.entry(key).or_default();
@@ -300,7 +305,23 @@ fn report(
             group.first = t;
         }
     }
+    if errors && path.ends_with("/chart") {
+        let step = super::inspector::window(to - from, 30000);
+        let times: Vec<_> = (from / step * step..=to).step_by(step as usize).collect();
+        let mut ranked: Vec<_> = groups.into_iter().collect();
+        ranked.sort_by_key(|(_, g)| std::cmp::Reverse(g.summary.total));
+        let series:Vec<_>=ranked.into_iter().take(5).map(|(k,g)|json!({"fieldName":k.trim_matches('"'),"values":times.iter().map(|t|g.bins.range(t..&(t+step)).map(|(_,b)|b.total).sum::<u64>()).collect::<Vec<_>>()})).collect();
+        return Ok(
+            json!({"title":"exceptionTrace","timestamp":times,"metricValueGroups":[{"groupName":"top5 error occurs","metricValues":series,"chartType":"line","unit":"COUNT"}]}),
+        );
+    }
     if path.ends_with("/chart") {
+        if groups.is_empty() {
+            let times: Vec<_> = (from / step * step..=to).step_by(step as usize).collect();
+            return Ok(
+                json!({"title":"uriStat","timestamp":times,"metricValueGroups":[{"chartType":if matches!(ty,"total"|"failure"){"bar"}else{"line"},"unit":"","metricValues":[],"groupName":""}]}),
+            );
+        }
         return Ok(graph(
             if errors { "Errors" } else { ty },
             &groups.remove("").unwrap_or_default().bins,
