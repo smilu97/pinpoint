@@ -8,7 +8,7 @@ Before the first upgrade, stop the old writer and use SQLite's `.backup` command
 
 Server maps, service maps and node/link statistics read persisted minute totals. Partial minutes and trace filters use indexed per-span and per-call columns. A late parent, child, chunk or retention deletion refreshes the affected minutes in the write transaction. Four read-only connections can reuse prepared queries while SQLite serializes writes. Native streaming RPCs collect up to 64 messages, stopping after 2 ms or once buffered messages reach 512 KiB. Explicit span batches and OTLP exports retain their request boundaries.
 
-See the [measurements and reproduction steps](parity/PERFORMANCE.md) for query speed, write overhead and memory use.
+See the [measurements and reproduction steps](parity/PERFORMANCE.md) for query speed, write overhead and memory use. See the [ARM64 load test](parity/MICRO.md) for CPU quotas, memory pressure and sustained collection.
 
 ## Build from the repository root
 
