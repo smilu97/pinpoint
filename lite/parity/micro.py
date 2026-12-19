@@ -14,12 +14,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode
 
+import grpc
 from google.protobuf.json_format import ParseDict
 from v1 import Service_pb2_grpc as rpc
 from v1 import Span_pb2 as spans
 from v1 import Stat_pb2 as stats
-
-import grpc
 
 
 def millis():
@@ -87,7 +86,16 @@ def mirror(span_client, stat_client, meta, end):
                 )
             )
             batch = spans.PSpanMessageBatch()
-            ParseDict(proto(json.loads(payload)), batch.span.add().span)
+            if isinstance(payload, bytes):
+                import zstandard
+
+                batch.span.add().span.ParseFromString(
+                    zstandard.ZstdDecompressor().decompress(
+                        payload, max_output_size=4 * 1024 * 1024
+                    )
+                )
+            else:
+                ParseDict(proto(json.loads(payload)), batch.span.add().span)
             reply = span_client.SendSpanBatch(batch, metadata=headers, timeout=10)
             assert not reply.partial_success.rejected_spans
             counts[headers[1][1]] += 1

@@ -55,26 +55,27 @@ impl Agent {
         match msg.field.ok_or_else(|| anyhow::anyhow!("empty span"))? {
             Field::Span(s) => {
                 ensure!(s.elapsed >= 0, "negative duration");
-                let mut payload = json!(s);
-                payload["collector_accept_time"] = json!(db::now_ns() / 1_000_000);
-                tx.append_span(db::Span {
-                    trace_id: self.trace_id(s.transaction_id.clone())?,
-                    span_id: s.span_id.to_string(),
-                    parent_id: (s.parent_span_id != -1).then(|| s.parent_span_id.to_string()),
-                    service: self.service.clone(),
-                    application: self.application.clone(),
-                    name: s
-                        .accept_event
-                        .as_ref()
-                        .map(|a| a.rpc.clone())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("API {}", s.api_id)),
-                    start_ns: millis(s.start_time)?,
-                    duration_ns: i64::from(s.elapsed) * 1_000_000,
-                    error: s.err != 0 || s.exception_info.is_some(),
-                    session: Some(self.session.clone()),
-                    payload,
-                })?;
+                tx.append_native(
+                    db::Span {
+                        trace_id: self.trace_id(s.transaction_id.clone())?,
+                        span_id: s.span_id.to_string(),
+                        parent_id: (s.parent_span_id != -1).then(|| s.parent_span_id.to_string()),
+                        service: self.service.clone(),
+                        application: self.application.clone(),
+                        name: s
+                            .accept_event
+                            .as_ref()
+                            .map(|a| a.rpc.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("API {}", s.api_id)),
+                        start_ns: millis(s.start_time)?,
+                        duration_ns: i64::from(s.elapsed) * 1_000_000,
+                        error: s.err != 0 || s.exception_info.is_some(),
+                        session: Some(self.session.clone()),
+                        payload: Value::Null,
+                    },
+                    &s,
+                )?;
             }
             Field::SpanChunk(c) => {
                 let trace = self.trace_id(c.transaction_id.clone())?;
@@ -187,7 +188,7 @@ impl Db {
                 }
             }
             let agent = agent.clone();
-            self.write(move |tx| {
+            self.ingest(move |tx| {
                 // A malformed packet must not roll back earlier valid packets from this stream.
                 for msg in batch {
                     tx.execute_batch("SAVEPOINT packet")?;
@@ -385,7 +386,7 @@ impl span_server::Span for Db {
     ) -> Result<Response<PSpanResultBatch>, Status> {
         let agent = Agent::from(&req)?;
         let batch = req.into_inner();
-        self.write(move |tx| {
+        self.ingest(move |tx| {
             for msg in batch.span {
                 agent.span(tx, msg)?;
             }

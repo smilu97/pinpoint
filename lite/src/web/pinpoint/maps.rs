@@ -86,7 +86,7 @@ pub(super) fn filtered(
     }
     let mut st = c.prepare("SELECT DISTINCT s.trace_id,s.accepted_ms FROM web_spans s WHERE s.application=?1 AND s.accepted_ms BETWEEN ?2 AND ?3
         AND (?4 IS NULL OR s.service=?4) AND NOT EXISTS(SELECT 1 FROM json_each(?5) f WHERE NOT EXISTS(
-        SELECT 1 FROM spans t LEFT JOIN spans p ON t.parent_id=p.span_id AND p.trace_id=t.trace_id
+        SELECT 1 FROM web_spans t LEFT JOIN web_spans p ON t.parent_id=p.span_id AND p.trace_id=t.trace_id
         WHERE t.trace_id=s.trace_id
         AND t.application=coalesce(json_extract(f.value,'$.a'),json_extract(f.value,'$.ta'),t.application)
         AND t.service=coalesce(json_extract(f.value,'$.s'),json_extract(f.value,'$.ts'),t.service)

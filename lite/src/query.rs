@@ -78,7 +78,7 @@ pub fn trace(c: &Connection, id: String) -> anyhow::Result<Value> {
            'start',s.start_ns/1e6,'duration',s.duration_ns/1e6,'error',s.error,'data',json(s.payload),
            'chunks',(SELECT json_group_array(json(payload) ORDER BY start_ns) FROM chunks
               WHERE trace_id=s.trace_id AND span_id=s.span_id))
-           FROM spans s LEFT JOIN metadata a ON a.session=s.session AND a.kind='api'
+           FROM web_spans s LEFT JOIN metadata a ON a.session=s.session AND a.kind='api'
            AND a.id=cast(json_extract(s.payload,'$.api_id') AS TEXT)
            WHERE s.trace_id=? ORDER BY s.start_ns",
         [&id],

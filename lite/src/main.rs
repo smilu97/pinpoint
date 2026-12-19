@@ -56,10 +56,23 @@ async fn main() -> Result<()> {
         (1..=36500).contains(&days),
         "PINPOINT_DAYS must be 1..36500"
     );
-    let db = Db::open(
+    let map_days = env::var("PINPOINT_MAP_DAYS")
+        .unwrap_or_else(|_| days.to_string())
+        .parse::<u32>()?;
+    ensure!(
+        (days..=36500).contains(&map_days),
+        "PINPOINT_MAP_DAYS must be PINPOINT_DAYS..36500"
+    );
+    let micro = match env::var("PINPOINT_PROFILE").as_deref() {
+        Ok("micro") => true,
+        Ok("default") | Err(env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("PINPOINT_PROFILE must be default or micro"),
+    };
+    let db = Db::open_profile(
         env::var("PINPOINT_DB")
             .unwrap_or_else(|_| "data/pinpoint.db".into())
             .into(),
+        micro,
     )?;
     let offset: u16 = env::var("PINPOINT_PORT_OFFSET")
         .unwrap_or_else(|_| "0".into())
@@ -72,7 +85,7 @@ async fn main() -> Result<()> {
     web::start_monitor(db.clone())?;
     tokio::spawn(async move {
         loop {
-            if let Err(e) = cleanup.expire(days).await {
+            if let Err(e) = cleanup.retain(days, map_days).await {
                 eprintln!("retention: {e}");
             }
             tokio::time::sleep(Duration::from_secs(3600)).await;

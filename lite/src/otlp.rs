@@ -190,7 +190,9 @@ fn metrics(tx: &Transaction, req: ExportMetricsServiceRequest) -> Result<()> {
 pub fn failure(e: anyhow::Error) -> Status {
     eprintln!("collector: {e}");
     if e.is::<rusqlite::Error>()
-        || e.is::<tokio::sync::TryAcquireError>()
+        || e.is::<tokio::time::error::Elapsed>()
+        || e.is::<tokio::sync::oneshot::error::RecvError>()
+        || e.is::<tokio::sync::mpsc::error::SendError<()>>()
         || e.is::<tokio::task::JoinError>()
     {
         Status::unavailable("storage unavailable")
@@ -207,7 +209,7 @@ macro_rules! export {
                 &self,
                 req: Request<$request>,
             ) -> Result<tonic::Response<$response>, Status> {
-                self.write(move |tx| $save(tx, req.into_inner()))
+                self.ingest(move |tx| $save(tx, req.into_inner()))
                     .await
                     .map_err(failure)?;
                 Ok(tonic::Response::new(Default::default()))
@@ -315,7 +317,7 @@ async fn receive<T: Message + Default + DeserializeOwned + 'static>(
         _ => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
     };
     let result = db
-        .write(move |tx| {
+        .ingest(move |tx| {
             let req = if json {
                 let mut data = serde_json::from_slice(&body)?;
                 normalize_numbers(&mut data, "")?;
@@ -404,7 +406,7 @@ async fn telegraf(
     if samples.is_empty() {
         return Err(bad);
     }
-    db.write(move |tx| {
+    db.ingest(move |tx| {
         for sample in samples {
             tx.append_metric(sample)?;
         }

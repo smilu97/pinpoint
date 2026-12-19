@@ -10,6 +10,48 @@ Tested on 2026-12-19 with release d1f258b7f7, Rust 1.95, Ubuntu 24.04 ARM64, App
 
 These are fixed limits. They approximate two vCPUs at full speed or at 10% each, with an optional 256 MiB reserve. They do not emulate CPU credit accounting, Graviton2 instruction throughput, a dedicated guest OS, EBS latency or throughput. No EC2 or Java deployment was benchmarked here.
 
+## Schema 3 rerun on 2026-12-19
+
+The [new measurements](micro-v3.csv) use the same ARM64 host, CPU quotas, memory caps, image bases, six-service source, rate steps and HTTP driver as the [original measurements](micro.csv). The new runs set PINPOINT_PROFILE=micro in all three containers. Both runs kept the seven-day default for detail and map data and used fresh volumes. Run the current script for schema 3. For the previous version use commit 173d77ad13.
+
+The new writer waits for queue capacity and commits queued exports together. Native spans use Zstd-compressed protobuf, and one index now enforces owner uniqueness and supports owner lookups. These are combined changes. One run per profile cannot separate the effect of each change or establish a sustained maximum. Each phase passed SQLite quick_check on all three volumes and recorded no OOM kill or restart.
+
+### One hour at 50 spans/s
+
+Each target stored all 180,000 controlled spans plus all relayed demo spans (9,401 Burst, 9,404 Base and 9,401 Low). There were no retries. All 14,400 HTTP reads per target passed response validation. Base previously rejected ten spans.
+
+| Profile | ACK p95 ms | ACK p99 ms | Map p95 ms | CPU % of a core | Throttled s | Peak MiB | End RSS MiB | Growth MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Burst | 27.3 → 21.17 | 36.41 → 28.37 | 44.74 → 42.71 | 7.6 → 7.5 | 0.0 → 0.0 | 844.9 → 233.3 | 39.6 → 30.1 | 987.5 → 203.0 |
+| Base | 32.07 → 28.17 | 85.19 → 97.28 | 51.79 → 64.28 | 7.1 → 6.5 | 86.2 → 130.8 | 769.5 → 234.2 | 42.3 → 29.8 | 987.1 → 204.3 |
+| Low | 32.17 → 20.53 | 69.37 → 51.9 | 48.31 → 109.03 | 7.8 → 6.3 | 76.0 → 123.7 | 768.0 → 230.7 | 47.4 → 28.3 | 988.2 → 202.3 |
+
+The arrows show previous → current. Disk growth fell by about 79%. At 202.3–204.3 MiB/hour the seven-day projection is 33.2–33.5 GiB, excluding headroom, backups and the OS. This extrapolation includes the initial WAL. Neither run exercised a seven-day purge. Tests with old rows cover keeping map summaries longer than raw spans.
+
+Map p95 increased under both 0.2 CPU quotas, most noticeably on Low. Average CPU fell while throttled time rose. Base ACK p99 also rose. The other three HTTP p95s improved on each profile. The accept_* fields in both CSVs use different clocks for span creation and collection. VM clock skew produced negative differences in this run. Use same-client monotonic ACK and scheduled ACK measurements for latency comparisons. The accept_count field remains the stored owner count.
+
+### One-minute steps
+
+Each row shows the previous and current results. ACK p95 is measured per batch. At 1,000 spans/s the previous run rejected 2,000 spans on Base and 1,100 on Low. The rerun persisted all 60,000 per profile, with higher ACK p95 on Low and Burst. The new queue can still time out under prolonged overload.
+
+| Profile | Target spans/s | Stored | ACK p95 ms | Disk growth MiB |
+|---|---:|---:|---:|---:|
+| Burst | 10 | 600 → 600 | 20.92 → 13.99 | 7.8 → 2.9 |
+| Burst | 50 | 3000 → 3000 | 20.88 → 18.59 | 16.4 → 3.3 |
+| Burst | 100 | 6000 → 6000 | 24.4 → 16.61 | 31.5 → 6.4 |
+| Burst | 500 | 30000 → 30000 | 43.81 → 24.12 | 156.8 → 31.6 |
+| Burst | 1000 | 60000 → 60000 | 53.49 → 60.67 | 314.5 → 63.8 |
+| Base | 10 | 600 → 600 | 18.72 → 13.26 | 7.8 → 2.9 |
+| Base | 50 | 3000 → 3000 | 15.17 → 17.8 | 16.4 → 3.3 |
+| Base | 100 | 6000 → 6000 | 24.69 → 21.27 | 32.0 → 6.5 |
+| Base | 500 | 30000 → 30000 | 197.79 → 110.75 | 157.0 → 31.2 |
+| Base | 1000 | 58000 → 60000 | 651.41 → 571.69 | 306.8 → 65.1 |
+| Low | 10 | 600 → 600 | 20.57 → 10.88 | 7.8 → 2.9 |
+| Low | 50 | 3000 → 3000 | 21.56 → 18.51 | 16.4 → 3.3 |
+| Low | 100 | 6000 → 6000 | 30.63 → 16.22 | 31.4 → 6.3 |
+| Low | 500 | 30000 → 30000 | 190.7 → 191.86 | 158.1 → 31.5 |
+| Low | 1000 | 58900 → 60000 | 562.91 → 688.3 | 309.1 → 64.0 |
+
 ## Reproduce
 
 Build the React assets per [Lite setup](../README.md), start the [six-service demo](../demo/README.md) on the host and let it generate a few traces. Run `bash lite/parity/micro.sh` at the repository root with uv, Docker BuildKit, ARM64 Linux and cgroup v2. Reserve loopback ports 18080, 28080, 38080 and 19991–19993, 29991–29993, 39991–39993. The script reports its temporary results directory and removes its containers and anonymous volumes after use. The script returns a nonzero exit status on a stored count mismatch, including expected overload losses. Both phases still run. The measurements used a manually staged build with the same sources, base images and packages. The Dockerfile packages those steps for reruns.
@@ -19,7 +61,7 @@ Build the React assets per [Lite setup](../README.md), start the [six-service de
 * Four persistent HTTP clients each request once per second. Server map and scatter (limit 100) cover the preceding five minutes of the controlled application. The other two fetch the latest acknowledged trace and the agent list. Timings include reading the body. Validation checks HTTP 200 and nonempty results. No browser rendering is included.
 * JSON timing arrays are count, p50, p95, p99 and maximum in milliseconds (nearest rank). ACK measures successful RPCs, scheduled ACK includes dispatch delay, and accept measures stored collector time minus client span creation time across host and VM clocks. Accept excludes commit time. Actual rows are checked after load. CPU is cgroup usage divided by elapsed time with 100% equal to one core. Throttled time is cumulative kernel accounting. Peak cgroup memory includes cache and is cumulative across the sweep. RSS is a point sample. Disk growth includes DB, WAL and SHM. Inspection adds small overhead.
 
-## One-minute steps
+## Original one-minute steps
 
 ACK shows p50/p95/p99 in ms per batch. Map shows p95 in ms. Stored counts exclude demo traffic. The [measurements](micro.csv) include all API percentiles, delayed dispatch, CPU throttling, memory, disk and gRPC errors. One batch holds target rate divided by ten spans.
 
@@ -43,7 +85,7 @@ ACK shows p50/p95/p99 in ms per batch. Map shows p95 in ms. Stored counts exclud
 
 At 1,000 spans/s, Base rejected 20 batches (3.33%) and Low rejected 11 (1.83%) with UNAVAILABLE. Logs reported “no permits available” on the collector, matching the eight-slot pending operation limit in db.rs. There were also two notification outbox permit errors on Base. The generator made no retries. Across the sweep, direct SQLite counts matched acknowledged spans by application, including 768 / 780 / 779 relayed spans on Burst / Base / Low. All three passed SQLite quick_check and had zero OOM kills or restarts. The single runs do not establish a ranking between the two 0.2 CPU profiles. An observed short-term peak does not establish a sustainable rate.
 
-## One hour at 50 spans/s
+## Original one hour at 50 spans/s
 
 Each fresh volume also received 9,430 demo spans (1,640 per service except PaymentKt at 1,230). All 14,400 reads per target returned valid nonempty responses. Stored counts below exclude the demo. Each container ran for 3,600 seconds without OOM or restart. All three SQLite databases passed quick_check. Counts from the spans table agreed with the collector ACK totals and map facts.
 

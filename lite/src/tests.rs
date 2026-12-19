@@ -1271,3 +1271,98 @@ async fn stream_flushes_valid_prefix_on_error() {
     .unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn compact_v2_migration_and_frozen_map_retention() {
+    use db::TraceStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.db");
+    let old = db::now_ns() - 2 * 86_400_000_000_000;
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(include_str!("schema.sql")).unwrap();
+        c.execute_batch(include_str!("map.sql")).unwrap();
+        c.execute("INSERT INTO spans VALUES ('old','1',NULL,'shop','shop','/',?,1,0,NULL,'{\"application_service_type\":1001}')",[old]).unwrap();
+        c.execute_batch("COMMIT").unwrap();
+    }
+    let db = Db::open_profile(path.clone(), true).unwrap();
+    db.write(|tx| {
+        tx.append_native(
+            db::Span {
+                trace_id: "new".into(),
+                span_id: "2".into(),
+                start_ns: db::now_ns(),
+                ..Default::default()
+            },
+            &PSpan {
+                span_id: 2,
+                application_service_type: 1001,
+                ..Default::default()
+            },
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.read(|c|{
+        assert_eq!(c.query_row("SELECT count(*) FROM web_spans WHERE json_extract(payload,'$.application_service_type')=1001",[],|r|r.get::<_,i64>(0))?,2);
+        assert!(c.query_row("SELECT typeof(payload)='blob' AND hex(substr(payload,1,4))='28B52FFD' FROM spans WHERE trace_id='new'",[],|r|r.get::<_,bool>(0))?);
+        Ok(())
+    }).await.unwrap();
+    db.retain(1, 7).await.unwrap();
+    drop(db);
+    let db = Db::open(path).unwrap();
+    for (days, count) in [(7, 2), (1, 1)] {
+        db.retain(1, days).await.unwrap();
+        db.read(move |c| {
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM spans", [], |r| r.get::<_, i64>(0))?,
+                1
+            );
+            assert_eq!(
+                c.query_row("SELECT sum(samples) FROM map_minutes", [], |r| r
+                    .get::<_, i64>(0))?,
+                count
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn concurrent_ingest_rollback_is_local_and_ack_follows_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_profile(dir.path().join("queue.db"), true).unwrap();
+    let mut jobs = tokio::task::JoinSet::new();
+    for id in 0..48 {
+        let db = db.clone();
+        jobs.spawn(async move {
+            let result = db
+                .ingest(move |tx| {
+                    tx.execute("INSERT INTO services VALUES (?)", [id])?;
+                    anyhow::ensure!(id % 3 != 0, "invalid input");
+                    Ok(id)
+                })
+                .await;
+            assert_eq!(result.ok(), (id % 3 != 0).then_some(id));
+            db.read(move |c| {
+                assert_eq!(
+                    c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM services WHERE name=?)",
+                        [id],
+                        |r| r.get::<_, bool>(0)
+                    )?,
+                    id % 3 != 0
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+    }
+    while let Some(result) = jobs.join_next().await {
+        result.unwrap();
+    }
+}

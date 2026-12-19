@@ -4,9 +4,11 @@ Run a collector, web API, Pinpoint React UI and hourly retention job in one Rust
 
 ## Storage upgrade and performance
 
-Before the first upgrade, stop the old writer and use SQLite's `.backup` command to save a restorable copy. The first open upgrades the database to schema version 2 and builds map indexes and one-minute summaries from retained spans and chunks. This runs in a transaction before the HTTP listener starts. Allow disk space for indexes, summary data and the WAL. Older binaries refuse a version 2 file. To roll back, use a separate copy of the backup and the old binary.
+Before the first upgrade, stop the old writer and use SQLite's `.backup` command to save a restorable copy. The first open upgrades the database to schema version 3, consolidates two map indexes and adds an acceptance timestamp column. Pre-v2 files also build map facts and one-minute summaries from retained spans and chunks. This runs in a transaction before the HTTP listener starts. Allow disk space for indexes, summary data and the WAL. Older binaries refuse a version 3 file. To roll back, use a separate copy of the backup and the old binary.
 
-Server maps, service maps and node/link statistics read persisted minute totals. Partial minutes and trace filters use indexed per-span and per-call columns. A late parent, child, chunk or retention deletion refreshes the affected minutes in the write transaction. Four read-only connections can reuse prepared queries while SQLite serializes writes. Native streaming RPCs collect up to 64 messages, stopping after 2 ms or once buffered messages reach 512 KiB. Explicit span batches and OTLP exports retain their request boundaries.
+New native spans use Zstd level 1 over the prost-encoded Pinpoint protobuf. Existing JSON rows, OTLP spans and separate chunks keep their format. Web reads decode mixed rows using a connection-local SQLite function. External SQLite clients can read the physical spans table, but need the decoder for the web_spans view. A schema upgrade does not shrink an existing database. Deleted pages are available for SQLite to reuse.
+
+Server maps, service maps and node/link statistics read persisted minute totals. Partial minutes and trace filters use indexed per-span and per-call columns. A late parent, child, chunk or retention deletion refreshes the affected minutes in the write transaction. Up to four read-only connections can reuse prepared queries while SQLite serializes writes. Native streaming RPCs collect up to 64 messages, stopping after 2 ms or once buffered messages reach 512 KiB. Explicit span batches and OTLP exports retain their request boundaries.
 
 See the [measurements and reproduction steps](parity/PERFORMANCE.md) for query speed, write overhead and memory use. See the [ARM64 load test](parity/MICRO.md) for CPU quotas, memory pressure and sustained collection.
 
@@ -32,6 +34,8 @@ For a local checkout workflow with six instrumented services and automatic HTTP 
 | PINPOINT_BIND | 127.0.0.1 | IP address for all six listeners |
 | PINPOINT_DB | data/pinpoint.db | Dedicated SQLite file relative to the working directory |
 | PINPOINT_DAYS | 7 | Event-time retention in days, 1 through 36500 |
+| PINPOINT_MAP_DAYS | PINPOINT_DAYS | Keep completed minute totals for up to 36500 days, at least PINPOINT_DAYS |
+| PINPOINT_PROFILE | default | micro uses two readers, 12 ingestion queue slots, a 1 MiB suggested page cache per connection and automatic WAL checkpoints every 512 pages |
 | PINPOINT_SERVICE_MAP | true | Override the initial map mode. Browser preferences still apply. |
 | PINPOINT_DEMO | false | The demo launcher enables real-time maps, application stats, webhooks and metric-only app discovery, and starts in Server Map mode. The default profile returns the v4.0.1 UI flags. Lite has no usage telemetry sender. |
 | PINPOINT_PORT_OFFSET | 0 | Add the same nonnegative offset to all six ports, up to 55542 |
@@ -44,6 +48,8 @@ For a local checkout workflow with six instrumented services and automatic HTTP 
 Keep the listeners on loopback. By default the web API has no login. Login protects the web listener except public paths and the login form. The user directory edited in the UI does not grant login access. Set PINPOINT_LOGIN_USERS through a private environment and restart to change the accounts. Only logged-in administrators can use /admin/isEnable, /admin/enableAccess and /admin/disableAccess. Disabling access rejects new collector RPCs and HTTP ingest requests. Existing streams can continue. The stock admin client uses a password in the query string, so avoid URL logging. All ingest listeners remain plaintext and unauthenticated. Anyone with access to an unprotected web instance can read telemetry, request thread dumps and change users, dashboards and alarms.
 
 Keep channel credentials out of settings, which are stored as plaintext. Payloads can include SQL, exception messages, process arguments and request attributes. Filter sensitive fields before export and restrict access to the data directory. SQLite reuses space freed by retention. Agent and method metadata and service names persist independently of telemetry expiration.
+
+For example, set `PINPOINT_DAYS=1 PINPOINT_MAP_DAYS=7 PINPOINT_PROFILE=micro` to keep a day of detail and seven days of map summaries. Hourly cleanup freezes complete minutes by collector time before deleting expired detail. Frozen summaries no longer change when late packets arrive. They cannot restore individual traces, scatter points or partial-minute detail. Increasing retention later cannot reconstruct previously deleted data. Leave the retention settings equal for the original raw-data policy.
 
 ## Notifications
 
@@ -132,4 +138,4 @@ List requests return up to 100 recent results. Common filters are service, from 
 - GET /api/metrics/minutes requires service and name. It summarizes numeric OTLP samples per minute and label list using min, max, average and count. Cumulative counters are raw samples.
 - GET /api/logs supports a body substring q, minimum numeric severity and trace_id.
 
-A transaction commits each unary export or stream message. The first span per trace ID and span ID wins. Repeated identical chunks with the same key time are ignored. Logs and metric samples are append-only and retries may duplicate them. Eight outstanding writes and three reads are admitted per process. Reads wait up to two seconds for a slot. Saturation returns HTTP 503 or gRPC UNAVAILABLE. Keep exports below 4 MiB decompressed and narrow queries that exceed the 16 MiB result budget.
+The ingestion worker drains queued requests into one SQLite transaction. Savepoints isolate malformed requests. Positive acknowledgements follow commit and map projection. The first span per trace ID and span ID wins. Repeated identical chunks with the same key time are ignored. Logs and metric samples are append-only and retries may duplicate them. The default profile queues up to 24 ingestion requests and admits four concurrent reads. Ingestion queue admission and read slots have two-second timeouts. The queue is in memory and clients should handle transient failures. Saturation returns HTTP 503 or gRPC UNAVAILABLE. Keep exports below 4 MiB decompressed and narrow queries that exceed the 16 MiB result budget.

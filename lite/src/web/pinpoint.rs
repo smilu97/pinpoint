@@ -126,9 +126,9 @@ async fn applications(
     let service = service_header(&headers)?;
     let applications = db
         .read(move |c| {
-            let mut stmt = c.prepare("SELECT DISTINCT application,coalesce(json_extract(payload,'$.application_service_type'),0)
-             FROM spans WHERE (?1 IS NULL OR service=?1) AND NOT EXISTS(
-                SELECT 1 FROM settings x WHERE x.kind='removed' AND x.key=spans.application AND x.service=spans.service AND CAST(x.data AS INTEGER)>=spans.start_ns/1000000)
+            let mut stmt = c.prepare("SELECT DISTINCT application,code
+             FROM map_facts spans WHERE role<>2 AND (?1 IS NULL OR service=?1) AND NOT EXISTS(
+                SELECT 1 FROM settings x WHERE x.kind='removed' AND x.key=spans.application AND x.service=spans.service AND CAST(x.data AS INTEGER)>=spans.start_ms)
              UNION SELECT json_extract(session,'$[1]'),coalesce(json_extract(payload,'$.service_type'),0)
              FROM metadata WHERE kind='agent' AND (?1 IS NULL OR json_extract(session,'$[0]')=?1)
              UNION SELECT DISTINCT json_extract(payload,'$.application'),0 FROM metrics m

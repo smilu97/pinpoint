@@ -7,6 +7,9 @@ SELECT f.accepted_ms/60000 FROM map_pending d CROSS JOIN map_facts f
  WHERE f.trace_id=d.trace_id AND f.reference=d.span_id;
 DELETE FROM map_facts WHERE (trace_id,span_id) IN map_pending;
 
+INSERT INTO map_input SELECT s.* FROM map_pending d CROSS JOIN web_spans s
+WHERE s.trace_id=d.trace_id AND s.span_id=d.span_id;
+
 INSERT INTO map_facts
 SELECT NULL,s.trace_id,s.span_id,s.accepted_ms,s.start_ns/1000000,s.service,s.application,
     coalesce(json_extract(s.payload,'$.application_service_type'),0),
@@ -14,11 +17,10 @@ SELECT NULL,s.trace_id,s.span_id,s.accepted_ms,s.start_ns/1000000,s.service,s.ap
     CASE WHEN s.parent_id IS NULL AND json_type(s.payload,'$.accept_event')='object'
          AND json_extract(s.payload,'$.accept_event.parent_info') IS NULL THEN 1 ELSE 0 END,
     s.parent_id,NULL,NULL,NULL,s.duration_ns/1000000,s.error
-FROM map_pending d CROSS JOIN web_spans s WHERE s.trace_id=d.trace_id AND s.span_id=d.span_id;
+FROM map_input s;
 
 WITH packets AS (
-    SELECT s.trace_id,s.span_id,s.payload FROM map_pending d CROSS JOIN spans s
-    WHERE s.trace_id=d.trace_id AND s.span_id=d.span_id
+    SELECT s.trace_id,s.span_id,s.payload FROM map_input s
     UNION ALL
     SELECT c.trace_id,c.span_id,c.payload FROM map_pending d CROSS JOIN chunks c
     WHERE c.trace_id=d.trace_id AND c.span_id=d.span_id
@@ -34,3 +36,4 @@ SELECT NULL,trace_id,span_id,accepted_ms,start_ms,service,application,code,agent
     max(0,coalesce(json_extract(event,'$.end_elapsed'),0)),json_extract(event,'$.exception_info') IS NOT NULL
 FROM calls WHERE json_extract(msg,'$.destination_id')<>'';
 DELETE FROM map_pending;
+DELETE FROM map_input;

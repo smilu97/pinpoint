@@ -1,3 +1,5 @@
+mod codec;
+mod queue;
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OpenFlags, Transaction};
 use serde::Deserialize;
@@ -16,6 +18,8 @@ pub struct Db {
     path: Arc<PathBuf>,
     writer: Arc<Mutex<Connection>>,
     pending: Arc<Semaphore>,
+    queue: tokio::sync::mpsc::Sender<queue::Job>,
+    micro: bool,
     readers: Arc<Semaphore>,
     idle: Arc<Mutex<Vec<Connection>>>,
 }
@@ -81,14 +85,20 @@ fn flush_maps(c: &Connection) -> Result<()> {
     for statement in include_str!("project.sql").trim().split_terminator(';') {
         c.prepare_cached(statement)?.execute([])?;
     }
+    let frozen: i64 = c
+        .prepare_cached("SELECT frozen_before FROM map_retention")?
+        .query_row([], |r| r.get(0))?;
     let aggregate = include_str!("rollup.sql");
-    c.prepare_cached(&aggregate.replace("/* range */", "seq>?1"))?
-        .execute([last])?;
+    c.prepare_cached(&aggregate.replace("/* range */", "seq>?1 AND accepted_ms>=?2"))?
+        .execute([last, frozen * 60000])?;
     let mut dirty = c.prepare_cached("SELECT minute FROM map_dirty")?;
     let mut rebuild =
         c.prepare_cached(&aggregate.replace("/* range */", "accepted_ms BETWEEN ?1 AND ?2"))?;
     for minute in dirty.query_map([], |r| r.get::<_, i64>(0))? {
         let m = minute?;
+        if m < frozen {
+            continue;
+        }
         c.execute("DELETE FROM map_minutes WHERE minute=?", [m])?;
         rebuild.execute([m * 60000, m * 60000 + 59999])?;
     }
@@ -97,11 +107,16 @@ fn flush_maps(c: &Connection) -> Result<()> {
 }
 
 impl Db {
+    #[cfg(test)]
     pub fn open(path: PathBuf) -> Result<Self> {
+        Self::open_profile(path, false)
+    }
+    pub fn open_profile(path: PathBuf, micro: bool) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(&path)?;
+        codec::configure(&conn, micro)?;
         let application_id = conn.query_row("PRAGMA application_id", [], |r| r.get::<_, i32>(0))?;
         ensure!(
             application_id == 0x50504C54
@@ -111,22 +126,29 @@ impl Db {
             "PINPOINT_DB must be an empty file or a Pinpoint Lite database"
         );
         ensure!(
-            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? <= 2,
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? <= 3,
             "newer database schema"
         );
         conn.execute_batch(include_str!("schema.sql"))?;
         if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? < 2 {
             conn.execute_batch(include_str!("map.sql"))?;
-            flush_maps(&conn)?;
         }
+        if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? < 3 {
+            conn.execute_batch(include_str!("compact.sql"))?;
+        }
+        conn.execute_batch("CREATE TEMP TABLE map_input AS SELECT * FROM web_spans LIMIT 0;")?;
+        flush_maps(&conn)?;
         conn.execute_batch("COMMIT;")?;
+        let writer = Arc::new(Mutex::new(conn));
         Ok(Self {
             path: Arc::new(path),
             commands: Default::default(),
             collector: Default::default(),
-            writer: Arc::new(Mutex::new(conn)),
-            pending: Arc::new(Semaphore::new(8)),
-            readers: Arc::new(Semaphore::new(4)),
+            queue: queue::start(writer.clone(), if micro { 12 } else { 24 })?,
+            writer,
+            micro,
+            pending: Arc::new(Semaphore::new(1)),
+            readers: Arc::new(Semaphore::new(if micro { 2 } else { 4 })),
             idle: Default::default(),
         })
     }
@@ -135,7 +157,7 @@ impl Db {
         &self,
         f: impl FnOnce(&Transaction) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let permit = self.pending.clone().try_acquire_owned()?;
+        let permit = self.pending.clone().acquire_owned().await?;
         let writer = self.writer.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -160,11 +182,17 @@ impl Db {
                 .await??;
         let path = self.path.clone();
         let idle = self.idle.clone();
+        let micro = self.micro;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let mut conn = match idle.lock().unwrap().pop() {
                 Some(c) => c,
-                None => Connection::open_with_flags(&*path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+                None => {
+                    let conn =
+                        Connection::open_with_flags(&*path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    codec::configure(&conn, micro)?;
+                    conn
+                }
             };
             let result = {
                 let tx = conn.transaction()?;
@@ -187,12 +215,31 @@ impl Db {
              )",rusqlite::params![now_ns(),if graceful{10300}else{10301}])?)).await
     }
 
+    #[cfg(test)]
     pub async fn expire(&self, days: u32) -> Result<()> {
+        self.retain(days, days).await
+    }
+    pub async fn retain(&self, days: u32, map_days: u32) -> Result<()> {
+        ensure!(
+            days > 0 && map_days >= days && map_days <= 36500,
+            "invalid retention"
+        );
+        let now = now_ns() / 60_000_000_000;
+        self.write(move |tx| {
+            let boundary=if map_days>days {now-i64::from(days)*1440} else {0};
+            tx.execute("UPDATE map_retention SET frozen_before=max(frozen_before,?1)",[boundary])?;
+            tx.execute("DELETE FROM map_minutes WHERE minute < min((SELECT frozen_before FROM map_retention),?1)",[now-i64::from(map_days)*1440])?;
+            Ok(())
+        }).await?;
         self.write(|c|{
             c.execute("INSERT OR IGNORE INTO agent_counts SELECT (unixepoch()/86400-1)*86400000,count(DISTINCT json_extract(session,'$[2]')) FROM agent_events WHERE time_ns/1000000000 BETWEEN (unixepoch()/86400-1)*86400 AND unixepoch()/86400*86400-1 AND code=10100 HAVING count(*)>0",[])?;
             Ok(())
         }).await?;
-        let cutoff = now_ns().saturating_sub(i64::from(days) * 86_400_000_000_000);
+        let cutoff = if map_days > days {
+            (now - i64::from(days) * 1440) * 60_000_000_000
+        } else {
+            now_ns().saturating_sub(i64::from(days) * 86_400_000_000_000)
+        };
         for (table, column) in [
             ("spans", "start_ns"),
             ("chunks", "start_ns"),
@@ -241,6 +288,7 @@ pub fn now_ns() -> i64 {
 
 pub trait TraceStore {
     fn append_span(&self, span: Span) -> Result<()>;
+    fn append_native(&self, span: Span, raw: &crate::native::v1::PSpan) -> Result<()>;
     fn append_chunk(&self, trace: &str, span: &str, time: i64, payload: String) -> Result<()>;
 }
 pub trait MetricStore {
@@ -285,9 +333,14 @@ impl TraceStore for Transaction<'_> {
         )?;
         Ok(())
     }
+    fn append_native(&self, s: Span, raw: &crate::native::v1::PSpan) -> Result<()> {
+        self.prepare_cached("INSERT INTO spans VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(trace_id,span_id) DO NOTHING")?
+            .execute(params![s.trace_id,s.span_id,s.parent_id,s.service,s.application,s.name,s.start_ns,s.duration_ns,s.error,s.session,codec::compress(raw)?,now_ns()/1_000_000])?;
+        Ok(())
+    }
     fn append_span(&self, s: Span) -> Result<()> {
         self.prepare_cached(
-            "INSERT INTO spans VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            "INSERT INTO spans(trace_id,span_id,parent_id,service,application,name,start_ns,duration_ns,error,session,payload) VALUES (?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(trace_id,span_id) DO NOTHING",
         )?
         .execute(params![
